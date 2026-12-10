@@ -1,0 +1,46 @@
+# xv6 期末功能集成
+
+Ubuntu 26.04 WSL、QEMU 10.2.1、RISC-V GCC 15.2.0、binutils 2.46。以课程仓库的 util 提交 db9a9d8 为基线，在 final-integration 分支构建一个内核和一份文件系统镜像。
+
+## 构建和验收
+
+在 WSL 的集成工作区执行。
+
+    cd /home/lxz/oslab-final/xv6-integrated
+    make qemu
+    make grade
+
+make qemu 默认使用四核并构建新版文件系统镜像。make grade 通过 QEMU 串口检查验收输出，磁盘写入临时快照，日志目录为 test-results/。Ctrl-A 后按 X 可退出 QEMU。
+
+    make qemu CPUS=1
+    make qemu KERNEL_SUPERPAGES=0
+    python3 tests/integration.py paging --superpages 0 --log test-results/paging-4k.log
+
+内核超级页默认开启。CPUS 可配置，课程读写锁压力用例要求至少四核。新版镜像采用双重间接块布局，使用新的文件系统魔数。原课程镜像可以继续在原分支使用。
+
+## 启动诊断
+
+原版未指定编译目标指令集。本机工具链的默认目标带有 Zcb。在原内核最早的入口代码中，QEMU 记录到地址 0x80000010 处的 c.mul 触发非法指令，紧随其后的取指故障发生在地址 0x0。该异常早于串口初始化，所以没有内核启动输出。
+
+编译和汇编显式使用 -march=rv64gc，并重新构建内核和用户程序后，现有 WSL 环境的三核和四核 QEMU 都进入 shell。改动与 MIT xv6 上游提交 e90b257 的方向一致。见 [上游修复](https://github.com/mit-pdos/xv6-riscv/commit/e90b2575ae6efd40927fedb2425a1fc54ffa23df)。
+
+## 功能与关键接口
+
+| 实验 | 实现 |
+| --- | --- |
+| Lab1–2 | copy、sleep、primes、sixfive、find 和 find -exec。ostest 检查定时、进程、管道阻塞与唤醒、目录与文件元数据。 |
+| Lab3 | trace 和 sandbox 的约束在 fork 后继承，exec 后继续生效。sysinfo 汇报空闲内存与进程数。沙箱支持系统调用掩码与 open、exec 的指定路径例外。内存隔离的验收检查新页清零。 |
+| Lab4 | pgpte 描述页表项，vmprint 和 kpgtbl 展示页表，pgaccess 读取并清除访问位，ugetpid 读取用户只读的共享页。内核支持可配置的 2 MiB 映射。 |
+| Lab5 | bttest 检查内核栈回溯。sigalarm / sigreturn 实现周期定时、保存完整用户现场和防止处理函数重入。 |
+| Lab6 | fork 共享已有页并保留惰性分配空洞。写缺页和 copyout 按需拆分 COW，引用计数归零才归还物理页。 |
+| Lab7 | 每核空闲页链表优先本地分配，本地链表为空时批量从其他核取得空闲页。读写锁写者优先，ticks 读取与更新分别使用读锁和写锁。 |
+| Lab8 | 四核共享三级 FIFO 就绪队列。2/4/8 ticks 的本级预算用完时降级，每 64 ticks 提升优先级。mlfqtest 在各核运行并检查三级计时和提升次数。 |
+| Lab9 | 双重间接块使单文件支持 65,803 个 1 KiB 块，删除或截断释放两级索引。symlink 和 ln -s 支持最终路径分量的符号链接、相对目标、循环限制和 O_NOFOLLOW。 |
+
+Lab4 超级页的实现范围为内核直接映射。Lab8 使用共享三级队列，CPU 亲和性用于多核验收。集成范围为期末 PPT 的任务 1。
+
+## 测试说明
+
+游标式磁盘块搜索避免追加大文件时反复扫描已用块。bigfile 和 usertests 的 writebig 每次批量读写，仍逐块核对全部内容和 EOF。独立的 bigfile 也检查越界写入被拒绝并成功删除文件。
+
+kalloctest 保留实际耗尽物理页的测试。并发耗尽场景为另一个工作进程的 COW 栈和页表分配保留少量页，使测试可以持续验证并发分配和回收。
