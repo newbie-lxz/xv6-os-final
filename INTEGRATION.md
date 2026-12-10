@@ -44,3 +44,21 @@ Lab4 超级页的实现范围为内核直接映射。Lab8 使用共享三级队�
 游标式磁盘块搜索避免追加大文件时反复扫描已用块。bigfile 和 usertests 的 writebig 每次批量读写，仍逐块核对全部内容和 EOF。独立的 bigfile 也检查越界写入被拒绝并成功删除文件。
 
 kalloctest 保留实际耗尽物理页的测试。并发耗尽场景为另一个工作进程的 COW 栈和页表分配保留少量页，使测试可以持续验证并发分配和回收。
+
+## 2026-12-10 验收结果
+
+| 测试 | QEMU 核数 | 结果 |
+| --- | ---: | --- |
+| make qemu | 4 | 进入 xv6 shell，三个次级 hart 均启动 |
+| smoke | 4 | 用户命令、系统调用检查、回溯、alarmtest 0–3、并发符号链接及相对符号链接全部通过 |
+| pgtbltest 与 cowtest | 4 | 95 个内核 2 MiB 映射，访问位和共享 PID 通过，COW 输出 ALL COW TESTS PASSED |
+| pgtbltest，KERNEL_SUPERPAGES=0 | 4 | 0 个 2 MiB 映射，分页检查全部通过 |
+| kalloctest 与 rwlktest | 4 | 分配器 4 项通过，常规并发用例记录 0 次失败争抢，读写锁 4/4 核通过 |
+| mlfqtest | 4 | 每核均出现三级运行计时和两次优先级提升 |
+| bigfile | 1 | 写入并逐块读回 65,803 块，文件大小上限、EOF 和删除通过 |
+| usertests -q | 4 | ALL TESTS PASSED |
+| mkfs 镜像检查 | 宿主 | 9,000 个不同数据块和两个位图扇区逐一通过 |
+
+首次完整回归在 lazy_copy 暴露了堆缩减语义和 PID 共享页边界的兼容问题。保留原版 xv6 对缩减下溢的无操作语义，并把固定 ABI 页留在系统调用缓冲区范围之外后，针对性测试和完整回归均通过。
+
+原 xv6-labs-2025 工作区仍位于 util 的 db9a9d8，已有 fs.img.bk 保留。原仓库已登记 final-integration 分支，集成工作区位于相邻的 xv6-integrated 目录。
