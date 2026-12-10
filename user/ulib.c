@@ -1,7 +1,8 @@
 #include "kernel/types.h"
+#include "kernel/riscv.h"
+#include "kernel/memlayout.h"
 #include "kernel/stat.h"
 #include "kernel/fcntl.h"
-#include "kernel/riscv.h"
 #include "kernel/vm.h"
 #include "user/user.h"
 
@@ -158,3 +159,23 @@ sbrklazy(int n) {
   return sys_sbrk(n, SBRK_LAZY);
 }
 
+
+int
+parsemask(const char *text, uint64 *mask)
+{
+  if(*text == 0)
+    return -1;
+  *mask = 0;
+  for(; *text; text++){
+    if(*text < '0' || *text > '9' || *mask > (~0UL - (*text - '0')) / 10)
+      return -1;
+    *mask = *mask * 10 + (*text - '0');
+  }
+  return 0;
+}
+
+int
+ugetpid(void)
+{
+  return ((volatile struct usyscall *) USYSCALL)->pid;
+}

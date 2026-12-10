@@ -6,6 +6,9 @@
 #include "proc.h"
 #include "syscall.h"
 #include "defs.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
 
 // Fetch the uint64 at addr from the current process.
 int
@@ -102,6 +105,23 @@ extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
 
+extern uint64 sys_trace(void);
+extern uint64 sys_interpose(void);
+extern uint64 sys_sigalarm(void);
+extern uint64 sys_sigreturn(void);
+extern uint64 sys_symlink(void);
+extern uint64 sys_pgpte(void);
+extern uint64 sys_kpgtbl(void);
+extern uint64 sys_rwlktest(void);
+extern uint64 sys_cpupin(void);
+extern uint64 sys_sysinfo(void);
+extern uint64 sys_pgaccess(void);
+extern uint64 sys_vmprint(void);
+extern uint64 sys_backtrace(void);
+extern uint64 sys_statistics(void);
+extern uint64 sys_schedinfo(void);
+extern uint64 sys_setpriority(void);
+
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
 static uint64 (*syscalls[])(void) = {
@@ -126,6 +146,62 @@ static uint64 (*syscalls[])(void) = {
 [SYS_link]    sys_link,
 [SYS_mkdir]   sys_mkdir,
 [SYS_close]   sys_close,
+[SYS_trace] sys_trace,
+[SYS_interpose] sys_interpose,
+[SYS_sigalarm] sys_sigalarm,
+[SYS_sigreturn] sys_sigreturn,
+[SYS_symlink] sys_symlink,
+[SYS_pgpte] sys_pgpte,
+[SYS_kpgtbl] sys_kpgtbl,
+[SYS_rwlktest] sys_rwlktest,
+[SYS_cpupin] sys_cpupin,
+[SYS_sysinfo] sys_sysinfo,
+[SYS_pgaccess] sys_pgaccess,
+[SYS_vmprint] sys_vmprint,
+[SYS_backtrace] sys_backtrace,
+[SYS_statistics] sys_statistics,
+[SYS_schedinfo] sys_schedinfo,
+[SYS_setpriority] sys_setpriority,
+};
+
+static const char *const names[] = {
+  [SYS_fork] = "fork",
+  [SYS_exit] = "exit",
+  [SYS_wait] = "wait",
+  [SYS_pipe] = "pipe",
+  [SYS_read] = "read",
+  [SYS_kill] = "kill",
+  [SYS_exec] = "exec",
+  [SYS_fstat] = "fstat",
+  [SYS_chdir] = "chdir",
+  [SYS_dup] = "dup",
+  [SYS_getpid] = "getpid",
+  [SYS_sbrk] = "sbrk",
+  [SYS_pause] = "pause",
+  [SYS_uptime] = "uptime",
+  [SYS_open] = "open",
+  [SYS_write] = "write",
+  [SYS_mknod] = "mknod",
+  [SYS_unlink] = "unlink",
+  [SYS_link] = "link",
+  [SYS_mkdir] = "mkdir",
+  [SYS_close] = "close",
+  [SYS_trace] = "trace",
+  [SYS_interpose] = "interpose",
+  [SYS_sigalarm] = "sigalarm",
+  [SYS_sigreturn] = "sigreturn",
+  [SYS_symlink] = "symlink",
+  [SYS_pgpte] = "pgpte",
+  [SYS_kpgtbl] = "kpgtbl",
+  [SYS_rwlktest] = "rwlktest",
+  [SYS_cpupin] = "cpupin",
+  [SYS_sysinfo] = "sysinfo",
+  [SYS_pgaccess] = "pgaccess",
+  [SYS_vmprint] = "vmprint",
+  [SYS_backtrace] = "backtrace",
+  [SYS_statistics] = "statistics",
+  [SYS_schedinfo] = "schedinfo",
+  [SYS_setpriority] = "setpriority",
 };
 
 void
@@ -138,7 +214,21 @@ syscall(void)
   if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0
-    p->trapframe->a0 = syscalls[num]();
+    uint64 bit = 1UL << num;
+    int permitted = !(p->sandbox_mask & bit);
+
+    // The optional exception applies to open/exec path arguments only.
+    if(!permitted && p->sandbox_path[0] && (num == SYS_open || num == SYS_exec)){
+      char path[MAXPATH];
+      if(argstr(0, path, sizeof(path)) >= 0 &&
+         strncmp(path, p->sandbox_path, MAXPATH) == 0 &&
+         (path[0] == '/' || (p->cwd->dev == p->sandbox_dev &&
+                            p->cwd->inum == p->sandbox_inum)))
+        permitted = 1;
+    }
+    p->trapframe->a0 = permitted ? syscalls[num]() : -1;
+    if(p->trace_mask & bit)
+      printf("%d: syscall %s -> %ld\n", p->pid, names[num], (long)p->trapframe->a0);
   } else {
     printf("%d %s: unknown sys call %d\n",
             p->pid, p->name, num);

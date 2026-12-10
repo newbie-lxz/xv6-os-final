@@ -140,7 +140,8 @@ void            syscall();
 extern uint     ticks;
 void            trapinit(void);
 void            trapinithart(void);
-extern struct spinlock tickslock;
+extern struct rwspinlock tickslock;
+extern struct spinlock tickswaitlock;
 void            prepare_return(void);
 
 // uart.c
@@ -183,3 +184,19 @@ void            virtio_disk_intr(void);
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x)/sizeof((x)[0]))
+
+uint64 kfreemem(void);
+int proccount(void);
+
+void kref(uint64);
+uint krefs(uint64);
+uint kalloccontention(void);
+
+struct rwspinlock;
+void initrwlock(struct rwspinlock *);
+void read_acquire(struct rwspinlock *);
+void read_release(struct rwspinlock *);
+void write_acquire(struct rwspinlock *);
+void write_release(struct rwspinlock *);
+void schedtick(void);
+void schedboost(void);

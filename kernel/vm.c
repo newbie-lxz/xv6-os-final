@@ -57,8 +57,36 @@ kvmmake(void)
 void
 kvmmap(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, int perm)
 {
-  if(mappages(kpgtbl, va, sz, pa, perm) != 0)
-    panic("kvmmap");
+  while(sz){
+#if KERNEL_SUPERPAGES
+    if(sz >= SUPERPGSIZE && (va | pa) % SUPERPGSIZE == 0){
+      pte_t *root = &kpgtbl[PX(2, va)];
+      if(!(*root & PTE_V)){
+        pagetable_t next = uvmcreate();
+        if(!next)
+          panic("kvmmap: superpage");
+        *root = PA2PTE(next) | PTE_V;
+      }
+      pagetable_t next = (pagetable_t)PTE2PA(*root);
+      pte_t *leaf = &next[PX(1, va)];
+      if(*leaf & PTE_V)
+        panic("kvmmap: superpage remap");
+      *leaf = PA2PTE(pa) | perm | PTE_V;
+      va += SUPERPGSIZE;
+      pa += SUPERPGSIZE;
+      sz -= SUPERPGSIZE;
+      continue;
+    }
+#endif
+    uint64 part = SUPERPGSIZE - va % SUPERPGSIZE;
+    if(part > sz)
+      part = sz;
+    if(mappages(kpgtbl, va, part, pa, perm) != 0)
+      panic("kvmmap");
+    va += part;
+    pa += part;
+    sz -= part;
+  }
 }
 
 // Initialize the kernel_pagetable, shared by all CPUs.
@@ -103,6 +131,8 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   for(int level = 2; level > 0; level--) {
     pte_t *pte = &pagetable[PX(level, va)];
     if(*pte & PTE_V) {
+      if((*pte & (PTE_R | PTE_W | PTE_X)))
+        return alloc ? 0 : pte;
       pagetable = (pagetable_t)PTE2PA(*pte);
     } else {
       if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
@@ -287,40 +317,57 @@ uvmfree(pagetable_t pagetable, uint64 sz)
   freewalk(pagetable);
 }
 
-// Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
-// returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
+// Share valid pages, including read-only text. Lazy holes stay unmapped.
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
-  pte_t *pte;
-  uint64 pa, i;
-  uint flags;
-  char *mem;
+  uint64 va;
 
-  for(i = 0; i < sz; i += PGSIZE){
-    if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
-    if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
-    pa = PTE2PA(*pte);
-    flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
-      goto err;
+  for(va = 0; va < sz; va += PGSIZE){
+    pte_t *pte = walk(old, va, 0);
+    if(!pte || !(*pte & PTE_V))
+      continue;
+    uint flags = PTE_FLAGS(*pte);
+    if((flags & (PTE_W | PTE_U)) == (PTE_W | PTE_U))
+      flags = (flags & ~PTE_W) | PTE_COW;
+
+    uint64 pa = PTE2PA(*pte);
+    if(mappages(new, va, PGSIZE, pa, flags) < 0){
+      uvmunmap(new, 0, va / PGSIZE, 1);
+      return -1;
     }
+    kref(pa);
   }
-  return 0;
 
- err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
-  return -1;
+  // Only revoke parent writes once the child has a complete page table.
+  for(va = 0; va < sz; va += PGSIZE){
+    pte_t *pte = walk(old, va, 0);
+    if(pte && (*pte & (PTE_V | PTE_W | PTE_U)) == (PTE_V | PTE_W | PTE_U))
+      *pte = (*pte & ~PTE_W) | PTE_COW;
+  }
+  sfence_vma();
+  return 0;
+}
+
+// Resolve a COW write from the user trap or a kernel copyout.
+static uint64
+cowwrite(pte_t *pte)
+{
+  uint64 pa = PTE2PA(*pte);
+  uint flags = (PTE_FLAGS(*pte) & ~PTE_COW) | PTE_W;
+  if(krefs(pa) == 1){
+    *pte = PA2PTE(pa) | flags;
+  } else {
+    char *page = kalloc();
+    if(!page)
+      return 0;
+    memmove(page, (void*)pa, PGSIZE);
+    *pte = PA2PTE(page) | flags;
+    kfree((void*)pa);
+    pa = (uint64)page;
+  }
+  sfence_vma();
+  return pa;
 }
 
 // mark a PTE invalid for user access.
@@ -358,9 +405,12 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if((*pte & PTE_W) == 0)
+    if(*pte & PTE_COW){
+      if((pa0 = cowwrite(pte)) == 0)
+        return -1;
+    } else if((*pte & PTE_W) == 0) {
       return -1;
+    }
       
     n = PGSIZE - (dstva - va0);
     if(n > len)
@@ -455,17 +505,20 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   uint64 mem;
   struct proc *p = myproc();
 
-  if (va >= p->sz)
+  if(!p || p->pagetable != pagetable || va >= p->sz || va >= USYSCALL)
     return 0;
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+  pte_t *pte = walk(pagetable, va, 0);
+  if(pte && (*pte & PTE_V)){
+    if(!read && (*pte & (PTE_U | PTE_COW)) == (PTE_U | PTE_COW))
+      return cowwrite(pte);
     return 0;
   }
   mem = (uint64) kalloc();
   if(mem == 0)
     return 0;
   memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+  if (mappages(pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
     kfree((void *)mem);
     return 0;
   }
@@ -482,5 +535,89 @@ ismapped(pagetable_t pagetable, uint64 va)
   if (*pte & PTE_V){
     return 1;
   }
+  return 0;
+}
+
+static int
+print_pt(pagetable_t table, uint64 prefix, int level, int verbose)
+{
+  int large = 0;
+  for(int i = 0; i < 512; i++){
+    pte_t pte = table[i];
+    if(!(pte & PTE_V))
+      continue;
+    uint64 va = prefix | ((uint64)i << PXSHIFT(level));
+    if(verbose){
+      for(int j = level; j < 3; j++)
+        printf(" ..");
+      printf("%p: pte %p pa %p flags 0x%lx\n",
+             (void*)va, (void*)pte, (void*)PTE2PA(pte), PTE_FLAGS(pte));
+    }
+    if((pte & (PTE_R | PTE_W | PTE_X)))
+      large += level == 1;
+    else if(level > 0)
+      large += print_pt((pagetable_t)PTE2PA(pte), va, level - 1, verbose);
+  }
+  return large;
+}
+
+int
+vmprint(pagetable_t table)
+{
+  printf("page table %p\n", table);
+  return print_pt(table, 0, 2, 1);
+}
+
+uint64
+sys_pgpte(void)
+{
+  uint64 va;
+  argaddr(0, &va);
+  if(va >= MAXVA)
+    return 0;
+  pte_t *pte = walk(myproc()->pagetable, va, 0);
+  return pte ? *pte : 0;
+}
+
+uint64
+sys_vmprint(void)
+{
+  vmprint(myproc()->pagetable);
+  return 0;
+}
+
+uint64
+sys_kpgtbl(void)
+{
+  int verbose;
+  argint(0, &verbose);
+  if(verbose)
+    return vmprint(kernel_pagetable);
+  return print_pt(kernel_pagetable, 0, 2, 0);
+}
+
+uint64
+sys_pgaccess(void)
+{
+  struct proc *p = myproc();
+  uint64 va, dst, mask = 0;
+  int count;
+  argaddr(0, &va);
+  argint(1, &count);
+  argaddr(2, &dst);
+  if(count <= 0 || count > 64 || va >= USYSCALL ||
+     PGROUNDDOWN(va) + (uint64)count*PGSIZE > USYSCALL)
+    return -1;
+  for(int i = 0; i < count; i++){
+    pte_t *pte = walk(p->pagetable, va + i*PGSIZE, 0);
+    if(pte && (*pte & (PTE_V | PTE_U | PTE_A)) == (PTE_V | PTE_U | PTE_A))
+      mask |= 1UL << i;
+  }
+  if(copyout(p->pagetable, dst, (char*)&mask, (count+7)/8) < 0)
+    return -1;
+  for(int i = 0; i < count; i++)
+    if(mask & (1UL << i))
+      *walk(p->pagetable, va + i*PGSIZE, 0) &= ~PTE_A;
+  sfence_vma();
   return 0;
 }

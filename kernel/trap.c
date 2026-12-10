@@ -6,7 +6,8 @@
 #include "proc.h"
 #include "defs.h"
 
-struct spinlock tickslock;
+struct rwspinlock tickslock;
+struct spinlock tickswaitlock;
 uint ticks;
 
 extern char trampoline[], uservec[];
@@ -19,7 +20,8 @@ extern int devintr();
 void
 trapinit(void)
 {
-  initlock(&tickslock, "time");
+  initrwlock(&tickslock);
+  initlock(&tickswaitlock, "time wait");
 }
 
 // set up to take exceptions and traps while in the kernel.
@@ -81,8 +83,15 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
-    yield();
+  if(which_dev == 2){
+    if(p->alarm_interval && !p->alarm_active && ++p->alarm_elapsed >= p->alarm_interval){
+      p->alarm_saved = *p->trapframe;
+      p->alarm_elapsed = 0;
+      p->alarm_active = 1;
+      p->trapframe->epc = p->alarm_handler;
+    }
+    schedtick();
+  }
 
   prepare_return();
 
@@ -153,7 +162,7 @@ kerneltrap()
 
   // give up the CPU if this is a timer interrupt.
   if(which_dev == 2 && myproc() != 0)
-    yield();
+    schedtick();
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -165,10 +174,15 @@ void
 clockintr()
 {
   if(cpuid() == 0){
-    acquire(&tickslock);
-    ticks++;
+    // Pair the sleep condition with wakeup without holding an RW lock across sched().
+    acquire(&tickswaitlock);
+    write_acquire(&tickslock);
+    uint now = ++ticks;
+    write_release(&tickslock);
     wakeup(&ticks);
-    release(&tickslock);
+    release(&tickswaitlock);
+    if(now % MLFQ_BOOST_TICKS == 0)
+      schedboost();
   }
 
   // ask for the next timer interrupt. this also clears

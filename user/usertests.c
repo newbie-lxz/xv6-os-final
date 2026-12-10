@@ -581,49 +581,55 @@ writetest(char *s)
 void
 writebig(char *s)
 {
-  int i, fd, n;
-
-  fd = open("big", O_CREATE|O_RDWR);
+  enum { BATCH = 16 };
+  static uint data[BATCH][BSIZE / sizeof(uint)];
+  int fd = open("big", O_CREATE | O_RDWR);
   if(fd < 0){
     printf("%s: error: creat big failed!\n", s);
     exit(1);
   }
 
-  for(i = 0; i < MAXFILE; i++){
-    ((int*)buf)[0] = i;
-    if(write(fd, buf, BSIZE) != BSIZE){
-      printf("%s: error: write big file failed i=%d\n", s, i);
+  // The integrated filesystem has 65,803 blocks per file. Use larger
+  // writes while still verifying the contents of every individual block.
+  for(int block = 0; block < MAXFILE; ){
+    int count = MAXFILE - block;
+    if(count > BATCH)
+      count = BATCH;
+    for(int i = 0; i < count; i++)
+      data[i][0] = block + i;
+    if(write(fd, data, count*BSIZE) != count*BSIZE){
+      printf("%s: error: write big file failed i=%d\n", s, block);
       exit(1);
     }
+    block += count;
   }
 
   close(fd);
-
   fd = open("big", O_RDONLY);
   if(fd < 0){
     printf("%s: error: open big failed!\n", s);
     exit(1);
   }
 
-  n = 0;
-  for(;;){
-    i = read(fd, buf, BSIZE);
-    if(i == 0){
-      if(n != MAXFILE){
-        printf("%s: read only %d blocks from big", s, n);
+  for(int block = 0; block < MAXFILE; ){
+    int count = MAXFILE - block;
+    if(count > BATCH)
+      count = BATCH;
+    if(read(fd, data, count*BSIZE) != count*BSIZE){
+      printf("%s: read failed at block %d\n", s, block);
+      exit(1);
+    }
+    for(int i = 0; i < count; i++){
+      if(data[i][0] != block + i){
+        printf("%s: read content of block %d is %d\n", s, block + i, data[i][0]);
         exit(1);
       }
-      break;
-    } else if(i != BSIZE){
-      printf("%s: read failed %d\n", s, i);
-      exit(1);
     }
-    if(((int*)buf)[0] != n){
-      printf("%s: read content of block %d is %d\n", s,
-             n, ((int*)buf)[0]);
-      exit(1);
-    }
-    n++;
+    block += count;
+  }
+  if(read(fd, data, BSIZE) != 0){
+    printf("%s: unexpected data past EOF\n", s);
+    exit(1);
   }
   close(fd);
   if(unlink("big") < 0){

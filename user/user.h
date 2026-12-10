@@ -25,6 +25,26 @@ char* sys_sbrk(int,int);
 int pause(int);
 int uptime(void);
 
+struct sysinfo;
+struct schedinfo;
+int trace(uint64);
+int interpose(uint64, const char*);
+int sigalarm(int, void (*)(void));
+int sigreturn(void);
+int symlink(const char*, const char*);
+uint64 pgpte(const void*);
+int kpgtbl(int);
+int rwlktest(void);
+int cpupin(int);
+int sysinfo(struct sysinfo*);
+int pgaccess(const void*, int, void*);
+int vmprint(void);
+int backtrace(void);
+int statistics(void);
+int schedinfo(struct schedinfo*);
+int setpriority(int);
+int ugetpid(void);
+
 // ulib.c
 int stat(const char*, struct stat*);
 char* strcpy(char*, const char*);
@@ -47,3 +67,4 @@ void printf(const char*, ...) __attribute__ ((format (printf, 1, 2)));
 // umalloc.c
 void* malloc(uint);
 void free(void*);
+int parsemask(const char*, uint64*);

@@ -27,3 +27,8 @@ barrier
 *.pcap
 TAGS
 
+
+.kernel-superpages-*
+/fs.img.bk
+
+/test-results/

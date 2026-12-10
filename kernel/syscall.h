@@ -20,3 +20,20 @@
 #define SYS_link   19
 #define SYS_mkdir  20
 #define SYS_close  21
+
+#define SYS_trace         22
+#define SYS_interpose     23
+#define SYS_sigalarm      24
+#define SYS_sigreturn     25
+#define SYS_symlink       26
+#define SYS_pgpte         33
+#define SYS_kpgtbl        34
+#define SYS_rwlktest      35
+#define SYS_cpupin        36
+#define SYS_sysinfo       37
+#define SYS_pgaccess      38
+#define SYS_vmprint       39
+#define SYS_backtrace     40
+#define SYS_statistics    41
+#define SYS_schedinfo     42
+#define SYS_setpriority   43

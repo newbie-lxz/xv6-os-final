@@ -10,18 +10,10 @@
 #define NDEV         10  // maximum major device number
 #define ROOTDEV       1  // device number of file system root disk
 #define MAXARG       32  // max exec arguments
-#define MAXOPBLOCKS  10  // max # of blocks any FS op writes
+#define MAXOPBLOCKS  32  // max # of blocks any FS op writes
 #define LOGBLOCKS    (MAXOPBLOCKS*3)  // max data blocks in on-disk log
-#define NBUF         (MAXOPBLOCKS*3)  // size of disk block cache
-#ifdef LAB_FS
-#define FSSIZE       200000  // size of file system in blocks
-#else
-#ifdef LAB_LOCK
-#define FSSIZE       10000  // size of file system in blocks
-#else
-#define FSSIZE       2000   // size of file system in blocks
-#endif
-#endif
+#define NBUF         (LOGBLOCKS+8)   // size of disk block cache
+#define FSSIZE       200000  // allows files with double-indirect blocks
 #define MAXPATH      128   // maximum file path name
 
 #ifdef LAB_UTIL
@@ -31,3 +23,6 @@
 #endif
 
 
+
+#define MLFQ_LEVELS 3
+#define MLFQ_BOOST_TICKS 64

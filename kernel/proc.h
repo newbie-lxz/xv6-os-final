@@ -103,5 +103,23 @@ struct proc {
   struct context context;      // swtch() here to run process
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
+  struct usyscall *shared;
+  int priority;
+  int slice_used;
+  int pincpu;
+  uint ready_epoch;
+  uint sched_ticks[MLFQ_LEVELS];
+  uint sched_boosts;
+  struct proc *ready_next;
+  uint64 trace_mask;
+  uint64 sandbox_mask;
+  char sandbox_path[MAXPATH];
+  uint sandbox_dev;
+  uint sandbox_inum;
+  int alarm_interval;
+  int alarm_elapsed;
+  int alarm_active;
+  uint64 alarm_handler;
+  struct trapframe alarm_saved;
   char name[16];               // Process name (debugging)
 };

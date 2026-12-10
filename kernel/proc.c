@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "schedinfo.h"
 
 struct cpu cpus[NCPU];
 
@@ -17,6 +18,18 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+static void make_runnable(struct proc *p);
+
+// Process state is protected by p->lock. The queue lock protects links
+// and FIFO order. A scheduler releases it before taking a proc lock.
+static struct {
+  struct spinlock lock;
+  struct proc *head[MLFQ_LEVELS];
+  struct proc *tail[MLFQ_LEVELS];
+  uint epoch;
+} ready;
+static uint online_harts;
+static const int quantum[MLFQ_LEVELS] = { 2, 4, 8 };
 
 extern char trampoline[]; // trampoline.S
 
@@ -51,6 +64,7 @@ procinit(void)
   
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&ready.lock, "runqueue");
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
       p->state = UNUSED;
@@ -124,6 +138,16 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->priority = 0;
+  p->slice_used = 0;
+  p->pincpu = -1;
+  p->ready_epoch = __atomic_load_n(&ready.epoch, __ATOMIC_RELAXED);
+  p->sched_boosts = 0;
+  memset(p->sched_ticks, 0, sizeof(p->sched_ticks));
+  p->trace_mask = 0;
+  p->sandbox_mask = 0;
+  p->sandbox_path[0] = 0;
+  p->alarm_interval = p->alarm_elapsed = p->alarm_active = 0;
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -131,6 +155,14 @@ found:
     release(&p->lock);
     return 0;
   }
+
+  if((p->shared = kalloc()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+  memset(p->shared, 0, PGSIZE);
+  p->shared->pid = p->pid;
 
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
@@ -161,6 +193,9 @@ freeproc(struct proc *p)
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+  if(p->shared)
+    kfree(p->shared);
+  p->shared = 0;
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -202,6 +237,13 @@ proc_pagetable(struct proc *p)
     return 0;
   }
 
+  if(mappages(pagetable, USYSCALL, PGSIZE, (uint64)p->shared, PTE_R | PTE_U) < 0){
+    uvmunmap(pagetable, TRAMPOLINE, 1, 0);
+    uvmunmap(pagetable, TRAPFRAME, 1, 0);
+    uvmfree(pagetable, 0);
+    return 0;
+  }
+
   return pagetable;
 }
 
@@ -212,6 +254,7 @@ proc_freepagetable(pagetable_t pagetable, uint64 sz)
 {
   uvmunmap(pagetable, TRAMPOLINE, 1, 0);
   uvmunmap(pagetable, TRAPFRAME, 1, 0);
+  uvmunmap(pagetable, USYSCALL, 1, 0);
   uvmfree(pagetable, sz);
 }
 
@@ -226,7 +269,7 @@ userinit(void)
   
   p->cwd = namei("/");
 
-  p->state = RUNNABLE;
+  make_runnable(p);
 
   release(&p->lock);
 }
@@ -272,6 +315,18 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+  np->trace_mask = p->trace_mask;
+  np->sandbox_mask = p->sandbox_mask;
+  safestrcpy(np->sandbox_path, p->sandbox_path, sizeof(np->sandbox_path));
+  np->sandbox_dev = p->sandbox_dev;
+  np->sandbox_inum = p->sandbox_inum;
+  // A fork from an alarm handler must still be able to return from it.
+  np->alarm_interval = p->alarm_interval;
+  np->alarm_elapsed = p->alarm_elapsed;
+  np->alarm_active = p->alarm_active;
+  np->alarm_handler = p->alarm_handler;
+  if(p->alarm_active)
+    np->alarm_saved = p->alarm_saved;
 
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
@@ -296,7 +351,7 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
-  np->state = RUNNABLE;
+  make_runnable(np);
   release(&np->lock);
 
   return pid;
@@ -411,52 +466,133 @@ kwait(uint64 addr)
   }
 }
 
-// Per-CPU process scheduler.
-// Each CPU calls scheduler() after setting itself up.
-// Scheduler never returns.  It loops, doing:
-//  - choose a process to run.
-//  - swtch to start running that process.
-//  - eventually that process transfers control
-//    via swtch back to the scheduler.
+static void
+apply_boost(struct proc *p, uint epoch)
+{
+  if(p->ready_epoch != epoch){
+    p->ready_epoch = epoch;
+    p->priority = 0;
+    p->slice_used = 0;
+    p->sched_boosts++;
+  }
+}
+
+static void
+make_runnable(struct proc *p)
+{
+  p->state = RUNNABLE;
+  acquire(&ready.lock);
+  apply_boost(p, ready.epoch);
+  int q = p->priority;
+  p->ready_next = 0;
+  if(ready.tail[q])
+    ready.tail[q]->ready_next = p;
+  else
+    ready.head[q] = p;
+  ready.tail[q] = p;
+  release(&ready.lock);
+}
+
+void
+schedboost(void)
+{
+  acquire(&ready.lock);
+  __atomic_add_fetch(&ready.epoch, 1, __ATOMIC_RELAXED);
+  for(int q = 1; q < MLFQ_LEVELS; q++){
+    if(!ready.head[q])
+      continue;
+    if(ready.tail[0])
+      ready.tail[0]->ready_next = ready.head[q];
+    else
+      ready.head[0] = ready.head[q];
+    ready.tail[0] = ready.tail[q];
+    ready.head[q] = ready.tail[q] = 0;
+  }
+  release(&ready.lock);
+}
+
+static struct proc *
+dequeue(int cpu)
+{
+  acquire(&ready.lock);
+  for(int q = 0; q < MLFQ_LEVELS; q++){
+    struct proc *prev = 0;
+    for(struct proc *p = ready.head[q]; p; prev = p, p = p->ready_next){
+      if(p->pincpu >= 0 && p->pincpu != cpu)
+        continue;
+      if(prev)
+        prev->ready_next = p->ready_next;
+      else
+        ready.head[q] = p->ready_next;
+      if(ready.tail[q] == p)
+        ready.tail[q] = prev;
+      release(&ready.lock);
+      return p;
+    }
+  }
+  release(&ready.lock);
+  return 0;
+}
+
+// All harts use the same FIFO queues. A dequeued process is owned by the
+// local scheduler and cannot be dispatched by another hart.
 void
 scheduler(void)
 {
-  struct proc *p;
+  int cpu = cpuid();
   struct cpu *c = mycpu();
+  __atomic_fetch_or(&online_harts, 1U << cpu, __ATOMIC_RELEASE);
 
   c->proc = 0;
   for(;;){
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
-    int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if(p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
-      }
-      release(&p->lock);
-    }
-    if(found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+    struct proc *p = dequeue(cpu);
+    if(!p){
       asm volatile("wfi");
+      continue;
     }
+    acquire(&p->lock);
+    apply_boost(p, __atomic_load_n(&ready.epoch, __ATOMIC_RELAXED));
+    p->state = RUNNING;
+    c->proc = p;
+    swtch(&c->context, &p->context);
+    c->proc = 0;
+    release(&p->lock);
   }
+}
+
+// Preserve accumulated time across voluntary sleeps and higher-priority
+// preemption. Exhausting the budget moves a process down one queue.
+void
+schedtick(void)
+{
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  apply_boost(p, __atomic_load_n(&ready.epoch, __ATOMIC_RELAXED));
+  int q = p->priority;
+  p->sched_ticks[q]++;
+  int preempt = ++p->slice_used >= quantum[q];
+  if(preempt){
+    if(q + 1 < MLFQ_LEVELS)
+      p->priority++;
+    p->slice_used = 0;
+  } else if(q > 0) {
+    acquire(&ready.lock);
+    for(int i = 0; i < q && !preempt; i++)
+      for(struct proc *pending = ready.head[i]; pending; pending = pending->ready_next)
+        if(pending->pincpu < 0 || pending->pincpu == cpuid()){
+          preempt = 1;
+          break;
+        }
+    release(&ready.lock);
+  }
+  if(preempt){
+    make_runnable(p);
+    sched();
+  }
+  release(&p->lock);
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -492,7 +628,7 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
-  p->state = RUNNABLE;
+  make_runnable(p);
   sched();
   release(&p->lock);
 }
@@ -576,7 +712,7 @@ wakeup(void *chan)
     if(p != myproc()){
       acquire(&p->lock);
       if(p->state == SLEEPING && p->chan == chan) {
-        p->state = RUNNABLE;
+        make_runnable(p);
       }
       release(&p->lock);
     }
@@ -597,7 +733,7 @@ kkill(int pid)
       p->killed = 1;
       if(p->state == SLEEPING){
         // Wake process from sleep().
-        p->state = RUNNABLE;
+        make_runnable(p);
       }
       release(&p->lock);
       return 0;
@@ -684,4 +820,70 @@ procdump(void)
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
   }
+}
+
+int
+proccount(void)
+{
+  int n = 0;
+  for(struct proc *p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+    n += p->state != UNUSED;
+    release(&p->lock);
+  }
+  return n;
+}
+
+uint64
+sys_cpupin(void)
+{
+  int cpu;
+  argint(0, &cpu);
+  uint online = __atomic_load_n(&online_harts, __ATOMIC_ACQUIRE);
+  if(cpu < -1 || cpu >= NCPU || (cpu >= 0 && !(online & (1U << cpu))))
+    return -1;
+
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  p->pincpu = cpu;
+  if(cpu >= 0 && cpu != cpuid()){
+    make_runnable(p);
+    sched();
+  }
+  release(&p->lock);
+  return 0;
+}
+
+uint64
+sys_setpriority(void)
+{
+  int level;
+  argint(0, &level);
+  if(level < 0 || level >= MLFQ_LEVELS)
+    return -1;
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  apply_boost(p, __atomic_load_n(&ready.epoch, __ATOMIC_RELAXED));
+  p->priority = level;
+  p->slice_used = 0;
+  make_runnable(p);
+  sched();
+  release(&p->lock);
+  return 0;
+}
+
+uint64
+sys_schedinfo(void)
+{
+  uint64 dst;
+  argaddr(0, &dst);
+  struct proc *p = myproc();
+  struct schedinfo info;
+  acquire(&p->lock);
+  info.level = p->priority;
+  info.cpu = cpuid();
+  info.boosts = p->sched_boosts;
+  memmove(info.ticks, p->sched_ticks, sizeof(info.ticks));
+  release(&p->lock);
+  return copyout(p->pagetable, dst, (char*)&info, sizeof(info));
 }

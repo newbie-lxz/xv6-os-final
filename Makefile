@@ -1,10 +1,9 @@
 
-# To compile and run with a lab solution, set the lab name in conf/lab.mk
-# (e.g., LAB=util).  Run make grade to test solution with the lab's
-# grade script (e.g., grade-lab-util).
-
+# Build all integrated course labs into one kernel and disk image.
 -include conf/lab.mk
 
+KERNEL_SUPERPAGES ?= 1
+GRADE ?= integration
 K=kernel
 U=user
 
@@ -33,6 +32,7 @@ OBJS = \
   $K/virtio_disk.o
 
 OBJS_KCSAN = \
+  $K/rwtest.o \
   $K/start.o \
   $K/console.o \
   $K/printf.o \
@@ -44,19 +44,8 @@ OBJS_KCSAN += \
 	$K/kcsan.o
 endif
 
-ifeq ($(LAB),lock)
-OBJS += \
-	$K/stats.o\
-	$K/sprintf.o
-endif
 
 
-ifeq ($(LAB),net)
-OBJS += \
-	$K/e1000.o \
-	$K/net.o \
-	$K/pci.o
-endif
 
 
 # riscv64-unknown-elf- or riscv64-linux-gnu-
@@ -93,10 +82,7 @@ CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += -march=rv64gc
 ASFLAGS += -march=rv64gc
 
-ifdef LAB
-LABUPPER = $(shell echo $(LAB) | tr a-z A-Z)
-XCFLAGS += -DSOL_$(LABUPPER) -DLAB_$(LABUPPER)
-endif
+XCFLAGS += -DKERNEL_SUPERPAGES=$(KERNEL_SUPERPAGES)
 
 CFLAGS += $(XCFLAGS)
 CFLAGS += -MD
@@ -112,9 +98,6 @@ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
-ifeq ($(LAB),net)
-CFLAGS += -DNET_TESTS_PORT=$(SERVERPORT)
-endif
 
 ifdef KCSAN
 CFLAGS += -DKCSAN
@@ -148,9 +131,6 @@ tags: $(OBJS)
 
 ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o
 
-ifeq ($(LAB),lock)
-ULIB += $U/statistics.o
-endif
 
 _%: %.o $(ULIB) $U/user.ld
 	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
@@ -199,91 +179,33 @@ UPROGS=\
 	$U/_forphan\
 	$U/_dorphan\
 
-
-
-
-ifeq ($(LAB),syscall)
 UPROGS += \
-	$U/_attack\
-	$U/_secret
-endif
+	$U/_alarmtest \
+	$U/_bigfile \
+	$U/_bttest \
+	$U/_call \
+	$U/_copy \
+	$U/_cowtest \
+	$U/_find \
+	$U/_kalloctest \
+	$U/_memdump \
+	$U/_mlfqtest \
+	$U/_ostest \
+	$U/_pgtbltest \
+	$U/_primes \
+	$U/_rwlktest \
+	$U/_sandbox \
+	$U/_sixfive \
+	$U/_sleep \
+	$U/_symlinktest \
+	$U/_sysinfo \
+	$U/_trace
 
-ifeq ($(LAB),lock)
-UPROGS += \
-	$U/_stats
-endif
-
-ifeq ($(LAB),traps)
-UPROGS += \
-	$U/_call\
-	$U/_bttest
-endif
-
-ifeq ($(LAB),lazy)
-UPROGS += \
-	$U/_lazytests
-endif
-
-ifeq ($(LAB),cow)
-UPROGS += \
-	$U/_cowtest
-endif
-
-ifeq ($(LAB),thread)
-UPROGS += \
-	$U/_uthread
-
-$U/uthread_switch.o : $U/uthread_switch.S
-	$(CC) $(CFLAGS) -c -o $U/uthread_switch.o $U/uthread_switch.S
-
-$U/_uthread: $U/uthread.o $U/uthread_switch.o $(ULIB)
-	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_uthread $U/uthread.o $U/uthread_switch.o $(ULIB)
-	$(OBJDUMP) -S $U/_uthread > $U/uthread.asm
-
-ph: notxv6/ph.c
-	gcc -o ph -g -O2 $(XCFLAGS) notxv6/ph.c -pthread
-
-barrier: notxv6/barrier.c
-	gcc -o barrier -g -O2 $(XCFLAGS) notxv6/barrier.c -pthread
-endif
-
-ifeq ($(LAB),pgtbl)
-UPROGS += \
-	$U/_pgtbltest
-endif
-
-ifeq ($(LAB),lock)
-UPROGS += \
-	$U/_kalloctest\
-	$U/_bcachetest
-endif
-
-ifeq ($(LAB),fs)
-UPROGS += \
-	$U/_bigfile
-endif
-
-
-ifeq ($(LAB),mmap)
-UPROGS += \
-	$U/_mmaptest
-endif
-
-ifeq ($(LAB),net)
-UPROGS += \
-	$U/_nettest
-endif
-
-UEXTRA=
-ifeq ($(LAB),util)
-	UEXTRA += user/findtest.sh
-	UEXTRA += user/sixfive.txt
-	UPROGS += $U/_memdump
-endif
-
+UEXTRA = user/findtest.sh user/sixfive.txt
 
 fs.img: mkfs/mkfs README $(UEXTRA) $(UPROGS)
-	mkfs/mkfs fs.img README $(UEXTRA) $(UPROGS)
+	mkfs/mkfs $@.tmp README $(UEXTRA) $(UPROGS)
+	mv -f $@.tmp $@
 
 newfs.img: 
 	-mv -f fs.img fs.img.bk
@@ -293,7 +215,7 @@ newfs.img:
 clean:
 	rm -rf *.tex *.dvi *.idx *.aux *.log *.ind *.ilg *.dSYM *.zip *.pcap \
 	*/*.o */*.d */*.asm */*.sym \
-	$K/kernel fs.img \
+	$K/kernel fs.img fs.img.tmp \
 	mkfs/mkfs .gdbinit \
         $U/usys.S \
 	$(UPROGS)
@@ -305,10 +227,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
 	then echo "-gdb tcp::$(GDBPORT)"; \
 	else echo "-s -p $(GDBPORT)"; fi)
 ifndef CPUS
-CPUS := 3
-endif
-ifeq ($(LAB),fs)
-CPUS := 1
+CPUS := 4
 endif
 
 FWDPORT1 = $(shell expr `id -u` % 5000 + 25999)
@@ -319,10 +238,6 @@ QEMUOPTS += -global virtio-mmio.force-legacy=false
 QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
-ifeq ($(LAB),net)
-QEMUOPTS += -netdev user,id=net0,hostfwd=udp::$(FWDPORT1)-:2000,hostfwd=udp::$(FWDPORT2)-:2001 -object filter-dump,id=net0,netdev=net0,file=packets.pcap
-QEMUOPTS += -device e1000,netdev=net0,bus=pcie.0
-endif
 
 # makes a new fs.img
 qemu: check-qemu-version newfs.img $K/kernel fs.img
@@ -339,11 +254,6 @@ qemu-gdb: $K/kernel .gdbinit fs.img
 	@echo "*** Now run 'gdb' in another window." 1>&2
 	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
 
-ifeq ($(LAB),net)
-# try to generate a unique port for the echo server
-SERVERPORT = $(shell expr `id -u` % 5000 + 25099)
-
-endif
 
 ##
 ##  FOR testing lab grading script
@@ -357,10 +267,16 @@ print-gdbport:
 	@echo $(GDBPORT)
 
 grade:
-	@echo $(MAKE) clean
-	@$(MAKE) clean || \
-          (echo "'make clean' failed.  HINT: Do you have another running instance of xv6?" && exit 1)
-	./grade-lab-$(LAB) $(GRADEFLAGS)
+ifeq ($(GRADE),integration)
+	@mkdir -p test-results
+	@set -e; for group in smoke paging sched locks fs regression; do \
+	  cpus=$(CPUS); [ "$$group" != fs ] || cpus=1; \
+	  python3 tests/integration.py $$group --cpus $$cpus \
+	    --superpages $(KERNEL_SUPERPAGES) --log test-results/$$group.log; \
+	done
+else
+	./grade-lab-$(GRADE) $(GRADEFLAGS)
+endif
 
 ##
 ## FOR submissions
@@ -371,9 +287,9 @@ submit-check:
 		echo No .git directory, is this a git repository?; \
 		false; \
 	fi
-	@if test "$$(git symbolic-ref HEAD)" != refs/heads/$(LAB); then \
+	@if test "$$(git symbolic-ref HEAD)" != refs/heads/final-integration; then \
 		git branch; \
-		read -p "You are not on the $(LAB) branch.  Hand-in the current branch? [y/N] " r; \
+		read -p "You are not on the final-integration branch.  Hand-in the current branch? [y/N] " r; \
 		test "$$r" = y; \
 	fi
 	@if ! git diff-files --quiet || ! git diff-index --quiet --cached HEAD; then \
@@ -399,3 +315,14 @@ check-qemu-version:
 		echo "ERROR: Need qemu version >= $(MIN_QEMU_VERSION)"; \
 		exit 1; \
 	fi
+
+# Rebuild the mapper and its guest check when the configuration changes.
+superpage_config := .kernel-superpages-$(KERNEL_SUPERPAGES)
+$(superpage_config):
+	rm -f .kernel-superpages-0 .kernel-superpages-1
+	touch $@
+$K/vm.o $U/pgtbltest.o: $(superpage_config)
+
+.PHONY: qemu-test
+qemu-test: check-qemu-version $K/kernel fs.img
+	$(QEMU) $(QEMUOPTS) -snapshot

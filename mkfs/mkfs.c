@@ -240,13 +240,16 @@ balloc(int used)
   int i;
 
   printf("balloc: first %d blocks have been allocated\n", used);
-  assert(used < BPB);
-  bzero(buf, BSIZE);
-  for(i = 0; i < used; i++){
-    buf[i/8] = buf[i/8] | (0x1 << (i%8));
+  for(int base = 0; base < used; base += BPB){
+    bzero(buf, sizeof(buf));
+    int n = used - base;
+    if(n > BPB)
+      n = BPB;
+    for(i = 0; i < n; i++)
+      buf[i/8] |= 1 << (i%8);
+    printf("balloc: write bitmap block at sector %d\n", sb.bmapstart + base/BPB);
+    wsect(xint(sb.bmapstart) + base/BPB, buf);
   }
-  printf("balloc: write bitmap block at sector %d\n", sb.bmapstart);
-  wsect(sb.bmapstart, buf);
 }
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
@@ -258,7 +261,7 @@ iappend(uint inum, void *xp, int n)
   uint fbn, off, n1;
   struct dinode din;
   char buf[BSIZE];
-  uint indirect[NINDIRECT];
+  uint indirect[NINDIRECT], outer[NINDIRECT];
   uint x;
 
   rinode(inum, &din);
@@ -272,7 +275,7 @@ iappend(uint inum, void *xp, int n)
         din.addrs[fbn] = xint(freeblock++);
       }
       x = xint(din.addrs[fbn]);
-    } else {
+    } else if(fbn < NDIRECT + NINDIRECT){
       if(xint(din.addrs[NDIRECT]) == 0){
         din.addrs[NDIRECT] = xint(freeblock++);
       }
@@ -282,6 +285,24 @@ iappend(uint inum, void *xp, int n)
         wsect(xint(din.addrs[NDIRECT]), (char*)indirect);
       }
       x = xint(indirect[fbn-NDIRECT]);
+    } else {
+      uint block = fbn - NDIRECT - NINDIRECT;
+      uint i = block / NINDIRECT, j = block % NINDIRECT;
+      if(din.addrs[NDIRECT+1] == 0)
+        din.addrs[NDIRECT+1] = xint(freeblock++);
+      uint root = xint(din.addrs[NDIRECT+1]);
+      rsect(root, (char*)outer);
+      if(outer[i] == 0){
+        outer[i] = xint(freeblock++);
+        wsect(root, (char*)outer);
+      }
+      uint inner = xint(outer[i]);
+      rsect(inner, (char*)indirect);
+      if(indirect[j] == 0){
+        indirect[j] = xint(freeblock++);
+        wsect(inner, (char*)indirect);
+      }
+      x = xint(indirect[j]);
     }
     n1 = min(n, (fbn + 1) * BSIZE - off);
     rsect(x, buf);
