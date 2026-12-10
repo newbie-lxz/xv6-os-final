@@ -50,8 +50,11 @@ sys_sbrk(void)
   argint(0, &n);
   argint(1, &t);
   addr = myproc()->sz;
-  if((n > 0 && addr + n > USYSCALL) || (n < 0 && (uint64)-(long)n > addr))
+  if(n > 0 && addr + n > USYSCALL)
     return -1;
+  // Preserve xv6's no-op behavior when a shrink would underflow.
+  if(n < 0 && (uint64)-(long)n > addr)
+    return addr;
 
   if(t == SBRK_EAGER || n < 0) {
     if(growproc(n) < 0) {
