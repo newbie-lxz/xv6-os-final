@@ -3,6 +3,7 @@
 -include conf/lab.mk
 
 KERNEL_SUPERPAGES ?= 1
+SCHED ?= mlfq
 GRADE ?= integration
 K=kernel
 U=user
@@ -30,6 +31,13 @@ OBJS = \
   $K/kernelvec.o \
   $K/plic.o \
   $K/virtio_disk.o
+
+ifeq ($(SCHED),classes)
+OBJS += $K/schedclass.o
+SCHED_FLAGS = -DSCHED_CLASSES
+else ifneq ($(SCHED),mlfq)
+$(error SCHED must be mlfq or classes)
+endif
 
 OBJS_KCSAN = \
   $K/rwtest.o \
@@ -201,6 +209,10 @@ UPROGS += \
 	$U/_sysinfo \
 	$U/_trace
 
+ifeq ($(SCHED),classes)
+UPROGS += $U/_schedclasstest
+endif
+
 UEXTRA = user/findtest.sh user/sixfive.txt
 
 fs.img: mkfs/mkfs README $(UEXTRA) $(UPROGS)
@@ -215,7 +227,7 @@ newfs.img:
 clean:
 	rm -rf *.tex *.dvi *.idx *.aux *.log *.ind *.ilg *.dSYM *.zip *.pcap \
 	*/*.o */*.d */*.asm */*.sym \
-	$K/kernel fs.img fs.img.tmp \
+	$K/kernel fs.img fs.img.tmp $K/_sched-mlfq $K/_sched-classes $U/_schedclasstest \
 	mkfs/mkfs .gdbinit \
         $U/usys.S \
 	$(UPROGS)
@@ -315,6 +327,15 @@ check-qemu-version:
 		echo "ERROR: Need qemu version >= $(MIN_QEMU_VERSION)"; \
 		exit 1; \
 	fi
+
+# Changing scheduler changes struct proc and the programs in the image.
+sched_config := $K/_sched-$(SCHED)
+$(sched_config):
+	rm -f $K/_sched-mlfq $K/_sched-classes
+	touch $@
+sched_objects := $(patsubst %.c,%.o,$(wildcard $K/*.c))
+$(sched_objects): private CFLAGS += $(SCHED_FLAGS)
+$(sched_objects) fs.img: $(sched_config)
 
 # Rebuild the mapper and its guest check when the configuration changes.
 superpage_config := .kernel-superpages-$(KERNEL_SUPERPAGES)
