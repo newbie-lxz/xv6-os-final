@@ -60,6 +60,8 @@
 
 #define USYSCALL (TRAPFRAME - PGSIZE)
 
+#ifndef __ASSEMBLER__
 struct usyscall {
   int pid;
 };
+#endif
