@@ -6,6 +6,9 @@
 #include "proc.h"
 #include "defs.h"
 #include "schedinfo.h"
+#ifdef SCHED_CLASSES
+#include "schedclass.h"
+#endif
 
 struct cpu cpus[NCPU];
 
@@ -19,6 +22,9 @@ struct spinlock pid_lock;
 extern void forkret(void);
 static void freeproc(struct proc *p);
 static void make_runnable(struct proc *p);
+static uint online_harts;
+
+#ifndef SCHED_CLASSES
 
 // Process state is protected by p->lock. The queue lock protects links
 // and FIFO order. A scheduler releases it before taking a proc lock.
@@ -28,8 +34,8 @@ static struct {
   struct proc *tail[MLFQ_LEVELS];
   uint epoch;
 } ready;
-static uint online_harts;
 static const int quantum[MLFQ_LEVELS] = { 2, 4, 8 };
+#endif
 
 extern char trampoline[]; // trampoline.S
 
@@ -64,7 +70,11 @@ procinit(void)
   
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+#ifdef SCHED_CLASSES
+  schedclass_init();
+#else
   initlock(&ready.lock, "runqueue");
+#endif
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
       p->state = UNUSED;
@@ -141,7 +151,11 @@ found:
   p->priority = 0;
   p->slice_used = 0;
   p->pincpu = -1;
+#ifdef SCHED_CLASSES
+  p->vruntime = 0;
+#else
   p->ready_epoch = __atomic_load_n(&ready.epoch, __ATOMIC_RELAXED);
+#endif
   p->sched_boosts = 0;
   memset(p->sched_ticks, 0, sizeof(p->sched_ticks));
   p->trace_mask = 0;
@@ -466,6 +480,23 @@ kwait(uint64 addr)
   }
 }
 
+#ifdef SCHED_CLASSES
+// A running process is requeued only after its CPU time has been charged.
+static void
+make_runnable(struct proc *p)
+{
+  int running = p->state == RUNNING;
+  p->state = RUNNABLE;
+  if(!running)
+    schedclass_enqueue(p);
+}
+
+// The common clock calls this hook in both modes. Only MLFQ boosts.
+void
+schedboost(void)
+{
+}
+#else
 static void
 apply_boost(struct proc *p, uint epoch)
 {
@@ -533,8 +564,9 @@ dequeue(int cpu)
   release(&ready.lock);
   return 0;
 }
+#endif
 
-// All harts use the same FIFO queues. A dequeued process is owned by the
+// All harts share the run queues. A dequeued process is owned by the
 // local scheduler and cannot be dispatched by another hart.
 void
 scheduler(void)
@@ -548,6 +580,13 @@ scheduler(void)
     intr_on();
     intr_off();
 
+#ifdef SCHED_CLASSES
+    struct proc *p = schedclass_pick(cpu);
+    if(!p) // The CPU's idle task just returned.
+      continue;
+    acquire(&p->lock);
+    uint64 start = r_time();
+#else
     struct proc *p = dequeue(cpu);
     if(!p){
       asm volatile("wfi");
@@ -555,21 +594,28 @@ scheduler(void)
     }
     acquire(&p->lock);
     apply_boost(p, __atomic_load_n(&ready.epoch, __ATOMIC_RELAXED));
+#endif
     p->state = RUNNING;
     c->proc = p;
     swtch(&c->context, &p->context);
     c->proc = 0;
+#ifdef SCHED_CLASSES
+    schedclass_finish(p, cpu, r_time() - start);
+#endif
     release(&p->lock);
   }
 }
 
-// Preserve accumulated time across voluntary sleeps and higher-priority
-// preemption. Exhausting the budget moves a process down one queue.
 void
 schedtick(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
+#ifdef SCHED_CLASSES
+  p->sched_ticks[p->priority]++;
+  int preempt = schedclass_tick(p);
+#else
+  // MLFQ preserves accumulated time across sleeps and priority preemption.
   apply_boost(p, __atomic_load_n(&ready.epoch, __ATOMIC_RELAXED));
   int q = p->priority;
   p->sched_ticks[q]++;
@@ -588,6 +634,7 @@ schedtick(void)
         }
     release(&ready.lock);
   }
+#endif
   if(preempt){
     make_runnable(p);
     sched();
@@ -863,7 +910,9 @@ sys_setpriority(void)
     return -1;
   struct proc *p = myproc();
   acquire(&p->lock);
+#ifndef SCHED_CLASSES
   apply_boost(p, __atomic_load_n(&ready.epoch, __ATOMIC_RELAXED));
+#endif
   p->priority = level;
   p->slice_used = 0;
   make_runnable(p);
