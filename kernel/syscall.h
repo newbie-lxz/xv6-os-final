@@ -37,3 +37,6 @@
 #define SYS_statistics    41
 #define SYS_schedinfo     42
 #define SYS_setpriority   43
+
+#define SYS_mmap          44
+#define SYS_munmap        45

@@ -82,6 +82,19 @@ struct trapframe {
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 // Per-process state
+// Virtual memory area for mmap: one per mapped file region.
+struct vma {
+  int used;              // slot in use
+  uint64 addr;           // first virtual address of the region
+  uint64 len;            // length in bytes
+  int prot;              // PROT_READ / PROT_WRITE / PROT_EXEC
+  int flags;             // MAP_SHARED / MAP_PRIVATE
+  struct file *file;     // mapped file (refcount held)
+  uint64 offset;         // file offset of addr
+};
+
+#define NVMA 16
+
 struct proc {
   struct spinlock lock;
 
@@ -111,9 +124,6 @@ struct proc {
   uint sched_ticks[MLFQ_LEVELS];
   uint sched_boosts;
   struct proc *ready_next;
-#ifdef SCHED_CLASSES
-  uint64 vruntime;              // Equal-weight Fair service in RISC-V time units.
-#endif
   uint64 trace_mask;
   uint64 sandbox_mask;
   char sandbox_path[MAXPATH];
@@ -124,5 +134,7 @@ struct proc {
   int alarm_active;
   uint64 alarm_handler;
   struct trapframe alarm_saved;
+  struct vma vmas[NVMA];       // mmap'd regions
+  uint64 mmap_hint;            // next mmap grows down from here
   char name[16];               // Process name (debugging)
 };

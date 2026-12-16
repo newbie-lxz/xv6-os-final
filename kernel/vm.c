@@ -7,6 +7,9 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 
 /*
  * the kernel's page table.
@@ -505,15 +508,102 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
+// Translate mmap PROT_* flags into PTE permission bits.
+int
+prot2pte(int prot)
+{
+  int perm = PTE_U;
+  if(prot & PROT_READ)
+    perm |= PTE_R;
+  if(prot & PROT_WRITE)
+    perm |= PTE_W;
+  if(prot & PROT_EXEC)
+    perm |= PTE_X;
+  return perm;
+}
+
+// Write back the dirty pages of [va, va+len) (va aligned, len a multiple
+// of PGSIZE) to ip, starting at file offset foff. Caller must not hold ip's
+// sleeplock. Returns 0 on success, -1 on error.
+int
+vmwriteback(pagetable_t pagetable, uint64 va, uint64 len, uint64 foff, struct inode *ip)
+{
+  int r = 0;
+
+  // writing file blocks must happen inside a log transaction
+  begin_op();
+  ilock(ip);
+  for(uint64 a = va; a < va + len; a += PGSIZE){
+    pte_t *pte = walk(pagetable, a, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+    if((*pte & PTE_D) == 0)
+      continue;
+    uint64 off = foff + (a - va);
+    if(off >= ip->size)
+      break;
+    uint n = PGSIZE;
+    if(off + n > ip->size)
+      n = ip->size - off;
+    if(writei(ip, 0, PTE2PA(*pte), off, n) != (int)n){
+      r = -1;
+      break;
+    }
+  }
+  iunlock(ip);
+  end_op();
+  return r;
+}
+
 uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
   struct proc *p = myproc();
 
-  if(!p || p->pagetable != pagetable || va >= p->sz || va >= USYSCALL)
+  if(!p || p->pagetable != pagetable)
     return 0;
   va = PGROUNDDOWN(va);
+
+  // File-backed mmap region: lazily load the page from the file on
+  // first access. VMAs live in [p->sz, USYSCALL), so an address there
+  // is never part of the lazy heap handled below.
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used && va >= p->vmas[i].addr && va < p->vmas[i].addr + p->vmas[i].len){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(v){
+    if(va >= USYSCALL)
+      return 0;
+    pte_t *pte = walk(pagetable, va, 0);
+    if(pte && (*pte & PTE_V)){
+      // Write fault on a copy-on-write page (MAP_PRIVATE mapping after fork).
+      if(!read && (*pte & (PTE_U | PTE_COW)) == (PTE_U | PTE_COW))
+        return cowwrite(pte);
+      return 0;
+    }
+    if(!read && (v->prot & PROT_WRITE) == 0)
+      return 0;  // write to a read-only mapping
+    mem = (uint64) kalloc();
+    if(mem == 0)
+      return 0;
+    memset((void *) mem, 0, PGSIZE);
+    uint off = v->offset + (va - v->addr);
+    ilock(v->file->ip);
+    readi(v->file->ip, 0, mem, off, PGSIZE);
+    iunlock(v->file->ip);
+    if(mappages(pagetable, va, PGSIZE, mem, prot2pte(v->prot)) != 0){
+      kfree((void *) mem);
+      return 0;
+    }
+    return mem;
+  }
+
+  if(va >= p->sz || va >= USYSCALL)
+    return 0;
   pte_t *pte = walk(pagetable, va, 0);
   if(pte && (*pte & PTE_V)){
     if(!read && (*pte & (PTE_U | PTE_COW)) == (PTE_U | PTE_COW))

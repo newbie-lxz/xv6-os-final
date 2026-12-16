@@ -58,3 +58,5 @@ entry("backtrace");
 entry("statistics");
 entry("schedinfo");
 entry("setpriority");
+entry("mmap");
+entry("munmap");

@@ -121,6 +121,8 @@ extern uint64 sys_backtrace(void);
 extern uint64 sys_statistics(void);
 extern uint64 sys_schedinfo(void);
 extern uint64 sys_setpriority(void);
+extern uint64 sys_mmap(void);
+extern uint64 sys_munmap(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -162,6 +164,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_statistics] sys_statistics,
 [SYS_schedinfo] sys_schedinfo,
 [SYS_setpriority] sys_setpriority,
+[SYS_mmap] sys_mmap,
+[SYS_munmap] sys_munmap,
 };
 
 static const char *const names[] = {
@@ -202,6 +206,8 @@ static const char *const names[] = {
   [SYS_statistics] = "statistics",
   [SYS_schedinfo] = "schedinfo",
   [SYS_setpriority] = "setpriority",
+  [SYS_mmap] = "mmap",
+  [SYS_munmap] = "munmap",
 };
 
 void
