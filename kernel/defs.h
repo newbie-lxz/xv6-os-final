@@ -200,3 +200,12 @@ void write_acquire(struct rwspinlock *);
 void write_release(struct rwspinlock *);
 void schedtick(void);
 void schedboost(void);
+
+#ifdef LAB_NET
+void            tulip_init(void);
+void            tulip_intr(void);
+int             tulip_tx(const uchar *, int);
+void            netinit(void);
+void            net_rx(const uchar *, int);
+void            net_exit(int);
+#endif

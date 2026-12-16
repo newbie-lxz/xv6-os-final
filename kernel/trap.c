@@ -211,6 +211,10 @@ devintr()
       uartintr();
     } else if(irq == VIRTIO0_IRQ){
       virtio_disk_intr();
+#ifdef LAB_NET
+    } else if(irq == TULIP_IRQ){
+      tulip_intr();
+#endif
     } else if(irq){
       printf("unexpected interrupt irq=%d\n", irq);
     }

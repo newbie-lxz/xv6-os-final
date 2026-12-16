@@ -25,6 +25,13 @@
 #define VIRTIO0 0x10001000
 #define VIRTIO0_IRQ 1
 
+#ifdef LAB_NET
+// QEMU virt, PCI 00:01.0, BAR1 and INTA.
+#define TULIP_IRQ 33
+#define TULIP_ECAM 0x30008000L
+#define TULIP_MMIO 0x40000000L
+#endif
+
 // qemu puts platform-level interrupt controller (PLIC) here.
 #define PLIC 0x0c000000L
 #define PLIC_PRIORITY (PLIC + 0x0)
