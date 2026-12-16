@@ -58,3 +58,10 @@ entry("backtrace");
 entry("statistics");
 entry("schedinfo");
 entry("setpriority");
+
+print "#ifdef LAB_NET\n";
+entry("bind");
+entry("unbind");
+entry("send");
+entry("recv");
+print "#endif\n";

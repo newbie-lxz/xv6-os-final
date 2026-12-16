@@ -39,6 +39,15 @@ else ifneq ($(SCHED),mlfq)
 $(error SCHED must be mlfq or classes)
 endif
 
+# Leave the existing scheduler and default image unchanged.
+NET ?= 0
+ifeq ($(NET),1)
+XCFLAGS += -DLAB_NET
+OBJS += $K/tulip.o $K/net.o
+else ifneq ($(NET),0)
+$(error NET must be 0 or 1)
+endif
+
 OBJS_KCSAN = \
   $K/rwtest.o \
   $K/start.o \
@@ -213,6 +222,10 @@ ifeq ($(SCHED),classes)
 UPROGS += $U/_schedclasstest
 endif
 
+ifeq ($(NET),1)
+UPROGS += $U/_nettest
+endif
+
 UEXTRA = user/findtest.sh user/sixfive.txt
 
 fs.img: mkfs/mkfs README $(UEXTRA) $(UPROGS)
@@ -227,7 +240,7 @@ newfs.img:
 clean:
 	rm -rf *.tex *.dvi *.idx *.aux *.log *.ind *.ilg *.dSYM *.zip *.pcap \
 	*/*.o */*.d */*.asm */*.sym \
-	$K/kernel fs.img fs.img.tmp $K/_sched-mlfq $K/_sched-classes $U/_schedclasstest \
+	$K/kernel fs.img fs.img.tmp $K/_sched-mlfq $K/_sched-classes $U/_schedclasstest $U/_nettest $K/_net-0 $K/_net-1 \
 	mkfs/mkfs .gdbinit \
         $U/usys.S \
 	$(UPROGS)
@@ -250,6 +263,11 @@ QEMUOPTS += -global virtio-mmio.force-legacy=false
 QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
+
+ifeq ($(NET),1)
+QEMUOPTS += -netdev user,id=labnet,restrict=on,hostfwd=udp:127.0.0.1:$(FWDPORT1)-:2000,hostfwd=udp:127.0.0.1:$(FWDPORT2)-:2001
+QEMUOPTS += -device tulip,netdev=labnet,bus=pcie.0,addr=1,mac=52:54:00:12:34:56
+endif
 
 # makes a new fs.img
 qemu: check-qemu-version newfs.img $K/kernel fs.img
@@ -343,6 +361,19 @@ $(superpage_config):
 	rm -f .kernel-superpages-0 .kernel-superpages-1
 	touch $@
 $K/vm.o $U/pgtbltest.o: $(superpage_config)
+
+# Rebuild all C objects and assembly syscall stubs on network mode changes.
+net_config := $K/_net-$(NET)
+$(net_config):
+	rm -f $K/_net-0 $K/_net-1
+	touch $@
+$(sched_objects) $(ULIB) $(patsubst $U/_%,$U/%.o,$(UPROGS)) fs.img: $(net_config)
+
+.PHONY: test-net
+test-net:
+	$(MAKE) NET=1 $K/kernel fs.img
+	python3 tests/netcheck.py --selftest
+	python3 tests/netcheck.py
 
 .PHONY: qemu-test
 qemu-test: check-qemu-version $K/kernel fs.img

@@ -110,6 +110,12 @@ extern uint64 sys_interpose(void);
 extern uint64 sys_sigalarm(void);
 extern uint64 sys_sigreturn(void);
 extern uint64 sys_symlink(void);
+#ifdef LAB_NET
+extern uint64 sys_bind(void);
+extern uint64 sys_unbind(void);
+extern uint64 sys_send(void);
+extern uint64 sys_recv(void);
+#endif
 extern uint64 sys_pgpte(void);
 extern uint64 sys_kpgtbl(void);
 extern uint64 sys_rwlktest(void);
@@ -151,6 +157,12 @@ static uint64 (*syscalls[])(void) = {
 [SYS_sigalarm] sys_sigalarm,
 [SYS_sigreturn] sys_sigreturn,
 [SYS_symlink] sys_symlink,
+#ifdef LAB_NET
+[SYS_bind] sys_bind,
+[SYS_unbind] sys_unbind,
+[SYS_send] sys_send,
+[SYS_recv] sys_recv,
+#endif
 [SYS_pgpte] sys_pgpte,
 [SYS_kpgtbl] sys_kpgtbl,
 [SYS_rwlktest] sys_rwlktest,
@@ -191,6 +203,12 @@ static const char *const names[] = {
   [SYS_sigalarm] = "sigalarm",
   [SYS_sigreturn] = "sigreturn",
   [SYS_symlink] = "symlink",
+#ifdef LAB_NET
+  [SYS_bind] = "bind",
+  [SYS_unbind] = "unbind",
+  [SYS_send] = "send",
+  [SYS_recv] = "recv",
+#endif
   [SYS_pgpte] = "pgpte",
   [SYS_kpgtbl] = "kpgtbl",
   [SYS_rwlktest] = "rwlktest",

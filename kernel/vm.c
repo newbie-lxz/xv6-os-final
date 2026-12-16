@@ -32,6 +32,11 @@ kvmmake(void)
   // virtio mmio disk interface
   kvmmap(kpgtbl, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
 
+#ifdef LAB_NET
+  kvmmap(kpgtbl, TULIP_ECAM, TULIP_ECAM, PGSIZE, PTE_R | PTE_W);
+  kvmmap(kpgtbl, TULIP_MMIO, TULIP_MMIO, PGSIZE, PTE_R | PTE_W);
+#endif
+
   // PLIC
   kvmmap(kpgtbl, PLIC, PLIC, 0x4000000, PTE_R | PTE_W);
 

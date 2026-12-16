@@ -68,3 +68,10 @@ void printf(const char*, ...) __attribute__ ((format (printf, 1, 2)));
 void* malloc(uint);
 void free(void*);
 int parsemask(const char*, uint64*);
+
+#ifdef LAB_NET
+int bind(uint16);
+int unbind(uint16);
+int send(uint16, uint32, uint16, char*, uint32);
+int recv(uint16, uint32*, uint16*, char*, uint32);
+#endif
