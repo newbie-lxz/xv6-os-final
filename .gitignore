@@ -32,3 +32,7 @@ TAGS
 /fs.img.bk
 
 /test-results/
+
+/net-logs/
+__pycache__/
+*.swp

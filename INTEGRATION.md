@@ -62,3 +62,17 @@ kalloctest 保留实际耗尽物理页的测试。并发耗尽场景为另一个
 首次完整回归在 lazy_copy 暴露了堆缩减语义和 PID 共享页边界的兼容问题。保留原版 xv6 对缩减下溢的无操作语义，并把固定 ABI 页留在系统调用缓冲区范围之外后，针对性测试和完整回归均通过。
 
 原 xv6-labs-2025 工作区仍位于 util 的 db9a9d8，已有 fs.img.bk 保留。原仓库已登记 final-integration 分支，集成工作区位于相邻的 xv6-integrated 目录。
+
+## 任务二　Tulip 与 UDP
+
+网络功能默认关闭，沿用 128 MiB 内存、原有调度器选择与集成测试。将本分支合入其他改动后，在独立副本中依次运行下列命令。切换配置会重建镜像，请保留需要的镜像数据。
+
+    make test-net
+    make SCHED=classes test-net
+    make NET=0 SCHED=mlfq grade
+
+前两条分别在默认 MLFQ 和调度类配置下启用网络。需要支持 tulip 的 qemu-system-riscv64 及 Python 3。tests/netcheck.py 在本机回环地址与 QEMU 交换以太网帧，来宾输出 nettest: PASS 表示完成。日志和抓包在 net-logs/时间戳/。主机的 --selftest 只验证编解码。交互演示可运行 make NET=1 qemu-fs，在 xv6 中输入 nettest once，通过 Makefile 中 FWDPORT1 对应的本机 UDP 端口发送报文。
+
+驱动使用 PCI 00:01.0 和 IRQ 33。仅 0 号核处理设备中断。系统调用 29 至 32 分别为 bind、unbind、send、recv，保留 27 和 28，未调整调度调用编号。每端口按到达顺序保留最多 16 个包，队满丢新包。解绑、所有者退出或用户拷贝失败时回收相应缓存。内核只处理未分片的 IPv4/UDP 数据报。
+
+自动测试覆盖 ARP、双端口 80 次编号回显、短缓冲、空包、队满丢弃、解绑唤醒、退出清理和空闲页检查。独立实验版的运行记录不能代替本仓库不同调度配置的验收。
