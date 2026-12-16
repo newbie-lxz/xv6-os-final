@@ -20,6 +20,10 @@
 #include "fs.h"
 #include "buf.h"
 #include "file.h"
+#include "access.h"
+#if SECURITY
+#include "audit.h"
+#endif
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
 // there should be one superblock per disk device, but we run with
@@ -42,7 +46,7 @@ void
 fsinit(int dev) {
   readsb(dev, &sb);
   if(sb.magic != FSMAGIC)
-    panic("invalid file system");
+    panic("file system format mismatch");
   initlog(dev, &sb);
   ireclaim(dev);
 }
@@ -246,6 +250,12 @@ iupdate(struct inode *ip)
   dip->nlink = ip->nlink;
   dip->size = ip->size;
   memmove(dip->addrs, ip->addrs, sizeof(ip->addrs));
+#if SECURITY
+  dip->uid = ip->uid;
+  dip->gid = ip->gid;
+  dip->mode = ip->mode;
+  memset(dip->reserved, 0, sizeof(dip->reserved));
+#endif
   log_write(bp);
   brelse(bp);
 }
@@ -319,6 +329,11 @@ ilock(struct inode *ip)
     ip->nlink = dip->nlink;
     ip->size = dip->size;
     memmove(ip->addrs, dip->addrs, sizeof(ip->addrs));
+#if SECURITY
+    ip->uid = dip->uid;
+    ip->gid = dip->gid;
+    ip->mode = dip->mode;
+#endif
     brelse(bp);
     ip->valid = 1;
     if(ip->type == 0)
@@ -541,11 +556,17 @@ itrunc(struct inode *ip)
 void
 stati(struct inode *ip, struct stat *st)
 {
+  memset(st, 0, sizeof(*st));
   st->dev = ip->dev;
   st->ino = ip->inum;
   st->type = ip->type;
   st->nlink = ip->nlink;
   st->size = ip->size;
+#if SECURITY
+  st->uid = ip->uid;
+  st->gid = ip->gid;
+  st->mode = ip->mode;
+#endif
 }
 
 // Read data from inode.
@@ -728,6 +749,25 @@ skipelem(char *path, char *name)
   return path;
 }
 
+#if SECURITY
+int
+inode_access(struct inode *ip, int rights)
+{
+  struct proc *p = myproc();
+  int allowed;
+  if(p->uid == 0){
+    allowed = !(rights & ACC_X) || ip->type != T_FILE || (ip->mode & 0111);
+  } else {
+    // Select exactly one class. Never fall back to more permissive bits.
+    int shift = p->uid == ip->uid ? 6 : p->gid == ip->gid ? 3 : 0;
+    allowed = ((ip->mode >> shift) & rights) == rights;
+  }
+  if(!allowed)
+    audit_mark(AUDIT_FILE_ACCESS);
+  return allowed;
+}
+#endif
+
 // Look up and return the inode for a path name.
 // If parent != 0, return the inode for the parent and copy the final
 // path element into name, which must have room for DIRSIZ bytes.
@@ -744,7 +784,7 @@ namex(char *path, int nameiparent, char *name)
 
   while((path = skipelem(path, name)) != 0){
     ilock(ip);
-    if(ip->type != T_DIR){
+    if(ip->type != T_DIR || !inode_access(ip, ACC_X)){
       iunlockput(ip);
       return 0;
     }

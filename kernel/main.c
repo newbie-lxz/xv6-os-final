@@ -3,6 +3,15 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "defs.h"
+#if SECURITY
+#include "audit.h"
+#endif
+#if SHA256_SELFTEST
+void sha256_selftest(void);
+#endif
+#if MANIFEST_SELFTEST
+void manifest_selftest(void);
+#endif
 
 volatile static int started = 0;
 
@@ -28,6 +37,15 @@ main()
     iinit();         // inode table
     fileinit();      // file table
     virtio_disk_init(); // emulated hard disk
+#if SECURITY
+    audit_init();
+#endif
+#if SHA256_SELFTEST
+    sha256_selftest();
+#endif
+#if MANIFEST_SELFTEST
+    manifest_selftest();
+#endif
     userinit();      // first user process
     __sync_synchronize();
     started = 1;

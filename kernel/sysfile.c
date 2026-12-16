@@ -15,7 +15,18 @@
 #include "fs.h"
 #include "sleeplock.h"
 #include "file.h"
+#include "access.h"
 #include "fcntl.h"
+#if SECURITY
+#include "audit.h"
+
+static uint64
+deny_sandbox(void)
+{
+  audit_mark(AUDIT_SANDBOX);
+  return -1;
+}
+#endif
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -92,6 +103,11 @@ sys_write(void)
   if(argfd(0, 0, &f) < 0)
     return -1;
 
+#if SECURITY
+  if(myproc()->sandbox_readonly && f->type != FD_PIPE &&
+     !(f->type == FD_DEVICE && f->major == CONSOLE))
+    return deny_sandbox();
+#endif
   return filewrite(f, p, n);
 }
 
@@ -120,6 +136,91 @@ sys_fstat(void)
   return filestat(f, st);
 }
 
+#if SECURITY
+// Metadata operations resolve the final directory entry itself, including symlinks.
+uint64
+sys_pathstat(void)
+{
+  char path[MAXPATH];
+  uint64 dst;
+  struct stat st;
+
+  if(argstr(0, path, sizeof(path)) <= 0)
+    return -1;
+  argaddr(1, &dst);
+  begin_op();
+  struct inode *ip = namei(path);
+  if(ip == 0){
+    end_op();
+    return -1;
+  }
+  ilock(ip);
+  stati(ip, &st);
+  iunlockput(ip);
+  end_op();
+  return copyout(myproc()->pagetable, dst, (char *)&st, sizeof(st));
+}
+
+uint64
+sys_chmod(void)
+{
+  char path[MAXPATH];
+  int mode;
+  uint uid = myproc()->uid;
+
+  argint(1, &mode);
+  if(mode < 0 || mode > 0777 || argstr(0, path, sizeof(path)) <= 0)
+    return -1;
+  begin_op();
+  struct inode *ip = namei(path);
+  if(ip == 0){
+    end_op();
+    return -1;
+  }
+  ilock(ip);
+  int allowed = uid == 0 || uid == ip->uid;
+  if(allowed){
+    ip->mode = mode;
+    iupdate(ip);
+  }
+  iunlockput(ip);
+  end_op();
+  if(!allowed)
+    audit_mark(AUDIT_FILE_ACCESS);
+  return allowed ? 0 : -1;
+}
+
+uint64
+sys_chown(void)
+{
+  char path[MAXPATH];
+  int uid, gid;
+
+  argint(1, &uid);
+  argint(2, &gid);
+  if(uid < 0 || uid > 65534 || gid < 0 || gid > 65534 ||
+     argstr(0, path, sizeof(path)) <= 0)
+    return -1;
+  if(myproc()->uid != 0){
+    audit_mark(AUDIT_FILE_ACCESS);
+    return -1;
+  }
+  begin_op();
+  struct inode *ip = namei(path);
+  if(ip == 0){
+    end_op();
+    return -1;
+  }
+  ilock(ip);
+  ip->uid = uid;
+  ip->gid = gid;
+  iupdate(ip);
+  iunlockput(ip);
+  end_op();
+  return 0;
+}
+#endif
+
 // Create the path new as a link to the same inode as old.
 uint64
 sys_link(void)
@@ -143,6 +244,14 @@ sys_link(void)
     return -1;
   }
 
+#if SECURITY
+  if(myproc()->uid != 0 && myproc()->uid != ip->uid){
+    audit_mark(AUDIT_FILE_ACCESS);
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+#endif
   ip->nlink++;
   iupdate(ip);
   iunlock(ip);
@@ -150,7 +259,8 @@ sys_link(void)
   if((dp = nameiparent(new, name)) == 0)
     goto bad;
   ilock(dp);
-  if(dp->dev != ip->dev || dirlink(dp, name, ip->inum) < 0){
+  if(!inode_access(dp, ACC_W | ACC_X) || dp->dev != ip->dev ||
+     dirlink(dp, name, ip->inum) < 0){
     iunlockput(dp);
     goto bad;
   }
@@ -205,6 +315,9 @@ sys_unlink(void)
 
   ilock(dp);
 
+  if(!inode_access(dp, ACC_W | ACC_X))
+    goto bad;
+
   // Cannot unlink "." or "..".
   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
     goto bad;
@@ -254,6 +367,10 @@ create(char *path, short type, short major, short minor, char *target)
 
   ilock(dp);
 
+  if(!inode_access(dp, ACC_X)){
+    iunlockput(dp);
+    return 0;
+  }
   if((ip = dirlookup(dp, name, 0)) != 0){
     iunlockput(dp);
     ilock(ip);
@@ -263,7 +380,7 @@ create(char *path, short type, short major, short minor, char *target)
     return 0;
   }
 
-  if((ip = ialloc(dp->dev, type)) == 0){
+  if(!inode_access(dp, ACC_W) || (ip = ialloc(dp->dev, type)) == 0){
     iunlockput(dp);
     return 0;
   }
@@ -272,6 +389,11 @@ create(char *path, short type, short major, short minor, char *target)
   ip->major = major;
   ip->minor = minor;
   ip->nlink = 1;
+#if SECURITY
+  ip->uid = myproc()->uid;
+  ip->gid = myproc()->gid;
+  ip->mode = type == T_DIR ? 0755 : type == T_SYMLINK ? 0777 : 0644;
+#endif
   iupdate(ip);
 
   if(type == T_DIR){  // Create . and .. entries.
@@ -361,6 +483,18 @@ sys_open(void)
   int n;
 
   argint(1, &omode);
+#if SECURITY
+  int readonly = myproc()->sandbox_readonly;
+  if(readonly && (omode & (O_CREATE | O_TRUNC)))
+    return deny_sandbox();
+  int access = omode & (O_WRONLY | O_RDWR);
+  // Reject malformed requests before O_CREATE can add a directory entry.
+  if(access == (O_WRONLY | O_RDWR) ||
+     ((omode & O_TRUNC) && access == O_RDONLY))
+    return -1;
+  int rights = access == O_RDONLY ? ACC_R :
+               access == O_WRONLY ? ACC_W : ACC_R | ACC_W;
+#endif
   if((n = argstr(0, path, MAXPATH)) < 0)
     return -1;
 
@@ -381,9 +515,14 @@ sys_open(void)
   }
 
   for(int depth = 0; ip->type == T_SYMLINK && !(omode & O_NOFOLLOW); depth++){
-    if(depth == 10 || (myproc()->sandbox_mask & (1UL << SYS_open))){
+    int open_masked = (myproc()->sandbox_mask & (1UL << SYS_open)) != 0;
+    if(depth == 10 || open_masked){
       iunlockput(ip);
       end_op();
+#if SECURITY
+      if(open_masked)
+        return deny_sandbox();
+#endif
       return -1;
     }
     if((ip = followlink(ip, path)) == 0){
@@ -391,12 +530,27 @@ sys_open(void)
       return -1;
     }
   }
+#if SECURITY
+  if(readonly && access != O_RDONLY && !(ip->type == T_DEVICE && ip->major == CONSOLE)){
+    iunlockput(ip);
+    end_op();
+    return deny_sandbox();
+  }
+#endif
   if((ip->type == T_DIR || ip->type == T_SYMLINK) && (omode & ~O_NOFOLLOW) != O_RDONLY){
     iunlockput(ip);
     end_op();
     return -1;
   }
 
+#if SECURITY
+  // Check the final target before allocating an fd or truncating data.
+  if(!inode_access(ip, rights)){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+#endif
   if(ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)){
     iunlockput(ip);
     end_op();
@@ -454,6 +608,13 @@ sys_mknod(void)
   struct inode *ip;
   char path[MAXPATH];
   int major, minor;
+#if SECURITY
+  if(myproc()->uid != 0){
+    if(argstr(0, path, MAXPATH) > 0)
+      audit_mark(AUDIT_FILE_ACCESS);
+    return -1;
+  }
+#endif
 
   begin_op();
   argint(1, &major);
@@ -481,7 +642,7 @@ sys_chdir(void)
     return -1;
   }
   ilock(ip);
-  if(ip->type != T_DIR){
+  if(ip->type != T_DIR || !inode_access(ip, ACC_X)){
     iunlockput(ip);
     end_op();
     return -1;

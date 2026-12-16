@@ -114,6 +114,12 @@ struct proc {
 #ifdef SCHED_CLASSES
   uint64 vruntime;              // Equal-weight Fair service in RISC-V time units.
 #endif
+#if SECURITY
+  uint32 uid;
+  uint32 gid;
+  int sandbox_readonly;
+  int audit_pending; // Owned by the current syscall, never inherited.
+#endif
   uint64 trace_mask;
   uint64 sandbox_mask;
   char sandbox_path[MAXPATH];

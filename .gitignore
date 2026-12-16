@@ -12,6 +12,7 @@ initcode
 initcode.out
 kernelmemfs
 mkfs/mkfs
+mkfs/mkfs-sec
 kernel/kernel
 user/usys.S
 .gdbinit
@@ -30,5 +31,8 @@ TAGS
 
 .kernel-superpages-*
 /fs.img.bk
+/fs-sec.img.bk
+/fs.img.tmp
+/fs-sec.img.tmp
 
 /test-results/

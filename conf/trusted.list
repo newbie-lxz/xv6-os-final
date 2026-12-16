@@ -1,0 +1,5 @@
+# Root filename and check phase. boot also includes the exec phase.
+init boot
+sh boot
+cat exec
+ls exec

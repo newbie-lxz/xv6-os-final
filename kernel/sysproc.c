@@ -10,6 +10,10 @@
 #include "fs.h"
 #include "file.h"
 #include "sysinfo.h"
+#if SECURITY
+#include "sandbox.h"
+#include "syscall.h"
+#endif
 
 uint64
 sys_exit(void)
@@ -150,6 +154,30 @@ sys_interpose(void)
   return 0;
 }
 
+#if SECURITY
+uint64
+sys_setsandbox(void)
+{
+  int policy;
+  struct proc *p = myproc();
+  argint(0, &policy);
+  if(policy != SANDBOX_NOFORK && policy != SANDBOX_READONLY && policy != SANDBOX_RESTRICTED)
+    return -1;
+
+  if(policy != SANDBOX_READONLY)
+    p->sandbox_mask |= 1UL << SYS_fork;
+  if(policy != SANDBOX_NOFORK){
+    p->sandbox_readonly = 1;
+    p->sandbox_mask |= (1UL << SYS_unlink) | (1UL << SYS_mkdir) | (1UL << SYS_mknod) |
+                       (1UL << SYS_link) | (1UL << SYS_symlink) |
+                       (1UL << SYS_chmod) | (1UL << SYS_chown);
+  }
+  if(policy == SANDBOX_RESTRICTED)
+    p->sandbox_mask |= 1UL << SYS_kill;
+  return 0;
+}
+#endif
+
 uint64
 sys_sysinfo(void)
 {
@@ -214,3 +242,38 @@ sys_statistics(void)
 {
   return kalloccontention();
 }
+
+#if SECURITY
+#include "identity.h"
+
+uint64
+sys_getidentity(void)
+{
+  uint64 dst;
+  struct proc *p = myproc();
+  struct identity identity = { .uid = p->uid, .gid = p->gid };
+  argaddr(0, &dst);
+  return copyout(p->pagetable, dst, (char *)&identity, sizeof(identity));
+}
+
+uint64
+sys_dropidentity(void)
+{
+  int uid, gid;
+  struct proc *p = myproc();
+  argint(0, &uid);
+  argint(1, &gid);
+  // Identity is read across processes by kkill under the target's p->lock,
+  // so the identity transition must also hold p->lock to keep the two
+  // consistent. The process is RUNNING and does not already hold its lock.
+  acquire(&p->lock);
+  if(p->uid != 0 || uid < 1 || uid > 65534 || gid < 1 || gid > 65534){
+    release(&p->lock);
+    return -1;
+  }
+  p->uid = uid;
+  p->gid = gid;
+  release(&p->lock);
+  return 0;
+}
+#endif

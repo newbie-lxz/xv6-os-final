@@ -6,6 +6,9 @@
 #include "proc.h"
 #include "syscall.h"
 #include "defs.h"
+#if SECURITY
+#include "audit.h"
+#endif
 #include "sleeplock.h"
 #include "fs.h"
 #include "file.h"
@@ -121,6 +124,17 @@ extern uint64 sys_backtrace(void);
 extern uint64 sys_statistics(void);
 extern uint64 sys_schedinfo(void);
 extern uint64 sys_setpriority(void);
+#if SECURITY
+extern uint64 sys_verify(void);
+extern uint64 sys_getidentity(void);
+extern uint64 sys_dropidentity(void);
+extern uint64 sys_chmod(void);
+extern uint64 sys_chown(void);
+extern uint64 sys_pathstat(void);
+extern uint64 sys_setsandbox(void);
+static uint64 sys_auditread(void);
+extern uint64 sys_auditstat(void);
+#endif
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -162,6 +176,17 @@ static uint64 (*syscalls[])(void) = {
 [SYS_statistics] sys_statistics,
 [SYS_schedinfo] sys_schedinfo,
 [SYS_setpriority] sys_setpriority,
+#if SECURITY
+[SYS_verify] sys_verify,
+[SYS_getidentity] sys_getidentity,
+[SYS_dropidentity] sys_dropidentity,
+[SYS_chmod] sys_chmod,
+[SYS_chown] sys_chown,
+[SYS_pathstat] sys_pathstat,
+[SYS_setsandbox] sys_setsandbox,
+[SYS_auditread] sys_auditread,
+[SYS_auditstat] sys_auditstat,
+#endif
 };
 
 static const char *const names[] = {
@@ -202,7 +227,39 @@ static const char *const names[] = {
   [SYS_statistics] = "statistics",
   [SYS_schedinfo] = "schedinfo",
   [SYS_setpriority] = "setpriority",
+#if SECURITY
+  [SYS_verify] = "verify",
+  [SYS_getidentity] = "getidentity",
+  [SYS_dropidentity] = "dropidentity",
+  [SYS_chmod] = "chmod",
+  [SYS_chown] = "chown",
+  [SYS_pathstat] = "pathstat",
+  [SYS_setsandbox] = "setsandbox",
+  [SYS_auditread] = "auditread",
+  [SYS_auditstat] = "auditstat",
+#endif
 };
+
+#if SECURITY
+static uint64
+sys_auditread(void)
+{
+  struct proc *p = myproc();
+  if(p->uid != 0)
+    return AUDIT_DENIED;
+  uint64 seq, dst;
+  argaddr(0, &seq);
+  argaddr(1, &dst);
+
+  struct audit_entry entry = {0};
+  if(audit_snapshot(seq, &entry.event) < 0)
+    return -1;
+  int num = entry.event.syscall;
+  const char *name = num > 0 && num < NELEM(names) && names[num] ? names[num] : "unknown";
+  safestrcpy(entry.syscall_name, name, sizeof(entry.syscall_name));
+  return copyout(p->pagetable, dst, (char *)&entry, sizeof(entry));
+}
+#endif
 
 void
 syscall(void)
@@ -226,7 +283,17 @@ syscall(void)
                             p->cwd->inum == p->sandbox_inum)))
         permitted = 1;
     }
+#if SECURITY
+    p->audit_pending = AUDIT_NONE;
+#endif
     p->trapframe->a0 = permitted ? syscalls[num]() : -1;
+#if SECURITY
+    // Blocked audit queries must not generate more audit events.
+    if(!permitted && num != SYS_auditread && num != SYS_auditstat)
+      audit_mark(AUDIT_SANDBOX);
+    if(p->audit_pending != AUDIT_NONE)
+      audit_publish(num, (int)p->trapframe->a0);
+#endif
     if(p->trace_mask & bit)
       printf("%d: syscall %s -> %ld\n", p->pid, names[num], (long)p->trapframe->a0);
   } else {

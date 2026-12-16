@@ -6,6 +6,13 @@
 #include "proc.h"
 #include "defs.h"
 #include "schedinfo.h"
+#if SECURITY
+#include "boot_integrity.h"
+#include "audit.h"
+#endif
+#if INTEGRITY_SELFTEST
+void integrity_selftest(void);
+#endif
 #ifdef SCHED_CLASSES
 #include "schedclass.h"
 #endif
@@ -158,6 +165,11 @@ found:
 #endif
   p->sched_boosts = 0;
   memset(p->sched_ticks, 0, sizeof(p->sched_ticks));
+#if SECURITY
+  p->uid = p->gid = 0;
+  p->audit_pending = AUDIT_NONE;
+  p->sandbox_readonly = 0;
+#endif
   p->trace_mask = 0;
   p->sandbox_mask = 0;
   p->sandbox_path[0] = 0;
@@ -217,6 +229,11 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+#if SECURITY
+  p->uid = p->gid = 0;
+  p->audit_pending = AUDIT_NONE;
+  p->sandbox_readonly = 0;
+#endif
   p->state = UNUSED;
 }
 
@@ -329,6 +346,11 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+#if SECURITY
+  np->uid = p->uid;
+  np->gid = p->gid;
+  np->sandbox_readonly = p->sandbox_readonly;
+#endif
   np->trace_mask = p->trace_mask;
   np->sandbox_mask = p->sandbox_mask;
   safestrcpy(np->sandbox_path, p->sandbox_path, sizeof(np->sandbox_path));
@@ -697,6 +719,13 @@ forkret(void)
     // regular process (e.g., because it calls sleep), and thus cannot
     // be run from main().
     fsinit(ROOTDEV);
+#if SECURITY
+    if(boot_integrity_check() != 0)
+      panic("boot integrity check failed");
+#endif
+#if INTEGRITY_SELFTEST
+    integrity_selftest();
+#endif
 
     first = 0;
     // ensure other cores see first=0.
@@ -773,10 +802,31 @@ int
 kkill(int pid)
 {
   struct proc *p;
+#if SECURITY
+  // Unused process slots have pid 0, which is never a valid target.
+  if(pid <= 0)
+    return -1;
+  struct proc *caller = myproc();
+#endif
 
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
     if(p->pid == pid){
+#if SECURITY
+      // UID authorization, decided while holding the target's lock.
+      // UID 0 may kill any process; otherwise only a same-UID target is
+      // permitted (a non-zero caller can never match a UID-0 target, so
+      // ordinary users are denied against admin processes as well).
+      // sys_dropidentity updates uid/gid under p->lock, which makes this
+      // read of p->uid consistent with a concurrent identity change. The
+      // caller's uid is stable: it is myproc(), which cannot concurrently
+      // run dropidentity on itself while executing this syscall.
+      if(caller->uid != 0 && caller->uid != p->uid){
+        release(&p->lock);
+        audit_mark(AUDIT_PROCESS_ACCESS);
+        return -1;
+      }
+#endif
       p->killed = 1;
       if(p->state == SLEEPING){
         // Wake process from sleep().

@@ -37,3 +37,12 @@
 #define SYS_statistics    41
 #define SYS_schedinfo     42
 #define SYS_setpriority   43
+#define SYS_verify        44
+#define SYS_getidentity   45
+#define SYS_dropidentity  46
+#define SYS_chmod         47
+#define SYS_chown         48
+#define SYS_pathstat      49
+#define SYS_setsandbox    50
+#define SYS_auditread     51
+#define SYS_auditstat     52
