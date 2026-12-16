@@ -5,6 +5,7 @@
 KERNEL_SUPERPAGES ?= 1
 SCHED ?= mlfq
 GRADE ?= integration
+TEST_GROUPS ?= smoke paging sched locks fs regression
 K=kernel
 U=user
 
@@ -247,7 +248,8 @@ FWDPORT2 = $(shell expr `id -u` % 5000 + 30999)
 
 QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
 QEMUOPTS += -global virtio-mmio.force-legacy=false
-QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
+DISK_IMAGE = fs.img
+QEMUOPTS += -drive file=$(DISK_IMAGE),if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 
@@ -281,10 +283,10 @@ print-gdbport:
 grade:
 ifeq ($(GRADE),integration)
 	@mkdir -p test-results
-	@set -e; for group in smoke paging sched locks fs regression; do \
-	  cpus=$(CPUS); [ "$$group" != fs ] || cpus=1; \
+	@set -e; for group in $(TEST_GROUPS); do \
+	  cpus=$(CPUS); case "$$group" in fs) cpus=1;; locks|rw) cpus=4;; esac; \
 	  python3 tests/integration.py $$group --cpus $$cpus \
-	    --superpages $(KERNEL_SUPERPAGES) --log test-results/$$group.log; \
+	    --sched $(SCHED) --superpages $(KERNEL_SUPERPAGES) --log test-results/$$group.log; \
 	done
 else
 	./grade-lab-$(GRADE) $(GRADEFLAGS)
@@ -346,4 +348,13 @@ $K/vm.o $U/pgtbltest.o: $(superpage_config)
 
 .PHONY: qemu-test
 qemu-test: check-qemu-version $K/kernel fs.img
+# Some Linux sandboxes mount QEMU's snapshot directory read-only.
+ifeq ($(shell test -w /var/tmp && echo yes),yes)
 	$(QEMU) $(QEMUOPTS) -snapshot
+else
+qemu-test: private DISK_IMAGE = $$disk
+qemu-test:
+	@set -e; disk=$$(mktemp); trap 'rm -f "$$disk"' EXIT; \
+	  cp --reflink=auto --sparse=always fs.img "$$disk"; \
+	  $(QEMU) $(QEMUOPTS)
+endif

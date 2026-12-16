@@ -28,50 +28,82 @@ match(char *path, char **command, int nargs)
   return wait(&status) != child || status != 0;
 }
 
+// Collect children on the heap so depth costs neither stack nor open files.
+struct pending {
+  struct pending *next;
+  char path[MAXPATH];
+};
+
 static int
-find(char *path, const char *name, char **command, int nargs)
+find(char *root, const char *name, char **command, int nargs)
 {
-  struct stat st;
-  struct dirent entry;
-  int fd = open(path, O_RDONLY | O_NOFOLLOW), failed = 0;
-  if(fd < 0 || fstat(fd, &st) < 0){
-    fprintf(2, "find: cannot read %s\n", path);
-    if(fd >= 0)
-      close(fd);
+  struct pending *todo = malloc(sizeof(*todo));
+  if(!todo || strlen(root) >= MAXPATH){
+    fprintf(2, "find: cannot start at %s\n", root);
+    if(todo)
+      free(todo);
     return 1;
   }
-
-  char *base = path;
-  for(char *c = path; *c; c++)
-    if(*c == '/' && c[1])
-      base = c + 1;
-  if(strcmp(base, name) == 0)
-    failed = match(path, command, nargs);
-
-  if(st.type == T_DIR){
-    char child[MAXPATH], entryname[DIRSIZ+1];
-    int n = strlen(path), got;
-    if(n + DIRSIZ + 2 > sizeof(child)){
-      fprintf(2, "find: path too long: %s\n", path);
-      close(fd);
-      return 1;
+  strcpy(todo->path, root);
+  todo->next = 0;
+  int failed = 0;
+  while(todo){
+    struct pending *item = todo;
+    todo = item->next;
+    char *path = item->path;
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if(fd < 0 || fstat(fd, &st) < 0){
+      fprintf(2, "find: cannot read %s\n", path);
+      if(fd >= 0)
+        close(fd);
+      free(item);
+      failed = 1;
+      continue;
     }
-    strcpy(child, path);
-    if(n && child[n-1] != '/')
-      child[n++] = '/';
-    while((got = read(fd, &entry, sizeof(entry))) == sizeof(entry)){
-      if(entry.inum == 0)
-        continue;
-      memmove(entryname, entry.name, DIRSIZ);
-      entryname[DIRSIZ] = 0;
-      if(strcmp(entryname, ".") == 0 || strcmp(entryname, "..") == 0)
-        continue;
-      strcpy(child + n, entryname);
-      failed |= find(child, name, command, nargs);
+
+    if(st.type == T_DIR){
+      // Splice the children before the remaining siblings in directory order.
+      struct pending **tail = &todo;
+      struct dirent entry;
+      int n = strlen(path), slash = n && path[n-1] != '/', got;
+      while((got = read(fd, &entry, sizeof(entry))) == sizeof(entry)){
+        if(!entry.inum)
+          continue;
+        char part[DIRSIZ+1];
+        memmove(part, entry.name, DIRSIZ);
+        part[DIRSIZ] = 0;
+        if(!strcmp(part, ".") || !strcmp(part, ".."))
+          continue;
+        if(n + slash + strlen(part) >= MAXPATH){
+          fprintf(2, "find: path too long under %s\n", path);
+          failed = 1;
+          continue;
+        }
+        struct pending *child = malloc(sizeof(*child));
+        if(!child){
+          fprintf(2, "find: out of memory\n");
+          exit(1);
+        }
+        memmove(child->path, path, n);
+        if(slash)
+          child->path[n] = '/';
+        strcpy(child->path + n + slash, part);
+        child->next = *tail;
+        *tail = child;
+        tail = &child->next;
+      }
+      failed |= got != 0;
     }
-    failed |= got != 0;
+    close(fd);
+    char *base = path;
+    for(char *c = path; *c; c++)
+      if(*c == '/' && c[1])
+        base = c + 1;
+    if(!strcmp(base, name))
+      failed |= match(path, command, nargs);
+    free(item);
   }
-  close(fd);
   return failed;
 }
 

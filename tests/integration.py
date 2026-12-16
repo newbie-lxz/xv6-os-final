@@ -12,10 +12,10 @@ from pathlib import Path
 
 
 class Qemu:
-    def __init__(self, cpus, superpages, logfile):
+    def __init__(self, cpus, superpages, logfile, sched):
         self.qemu = subprocess.Popen(
             ["make", "--no-print-directory", "-s", "qemu-test",
-             f"CPUS={cpus}", f"KERNEL_SUPERPAGES={superpages}"],
+             f"CPUS={cpus}", f"SCHED={sched}", f"KERNEL_SUPERPAGES={superpages}"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
@@ -52,6 +52,7 @@ class Qemu:
             if re.search(pattern, output, re.MULTILINE):
                 raise RuntimeError(f"{command!r} contained /{pattern}/\n{output[-3000:]}")
         print(f"PASS {command} ({time.monotonic() - start:.1f}s)", flush=True)
+        return output
 
     def close(self):
         try:
@@ -67,9 +68,9 @@ class Qemu:
             self.selector.close()
 
 
-def run(group, cpus, superpages, path):
+def run(group, cpus, superpages, path, sched):
     with path.open("wb") as logfile:
-        qemu = Qemu(cpus, superpages, logfile)
+        qemu = Qemu(cpus, superpages, logfile, sched)
         try:
             boot = qemu.expect(b"\n$ ", 60)
             assert "xv6 kernel is booting" in boot and "init: starting sh" in boot, boot
@@ -86,8 +87,21 @@ def run(group, cpus, superpages, path):
                 qemu.execute("echo ok > tryfind/match")
                 qemu.execute("find . match", "^./tryfind/match$")
                 qemu.execute("find . match -exec cat", "^ok$")
+                # Exceed both the old recursive stack limit and NOFILE.
+                deep = "tryfind"
+                for _ in range(17):
+                    deep += "/d"
+                    qemu.execute(f"mkdir {deep}", forbidden=("failed",))
+                qemu.execute(f"echo nested > {deep}/needle")
+                qemu.execute("find tryfind needle", f"^{deep}/needle$", forbidden=("usertrap", "cannot read"))
+                qemu.execute("find tryfind needle -exec cat", "^nested$", forbidden=("usertrap", "cannot read"))
                 qemu.execute("sysinfo", "^freemem [1-9][0-9]+ bytes$", "^nproc [1-9][0-9]*$")
                 qemu.execute("trace 32768 cat tryfind/match", r"^\d+: syscall open -> [0-9]+$", "^ok$")
+                # On SMP the child can log its open before the parent logs fork.
+                trace = qemu.execute("trace 32770 find tryfind match -exec cat", "^ok$")
+                child = re.search(r"^\d+: syscall fork -> ([1-9]\d*)$", trace, re.MULTILINE)
+                if not child or not re.search(rf"^{child[1]}: syscall open -> \d+$", trace, re.MULTILINE):
+                    raise RuntimeError(f"missing inherited trace after fork/exec\n{trace}")
                 qemu.execute("sandbox 32768 - cat tryfind/match", "cannot open", forbidden=("^ok$",))
                 qemu.execute("sandbox 32768 tryfind/match cat tryfind/match", "^ok$")
                 qemu.execute("ostest", "^ostest: OK$")
@@ -98,20 +112,27 @@ def run(group, cpus, superpages, path):
                 qemu.execute("cat tryfind/rel", "^ok$")
             elif group == "paging":
                 count = "[1-9][0-9]*" if superpages else "0"
-                qemu.execute("pgtbltest", "^print_pgtbl: OK$", "^ugetpid_test: OK$",
+                kernel = ()
+                if superpages:
+                    kernel = (r"^ \.\. \.\.0x0000000080200000: .*pa 0x0000000080200000 flags 0x[4c]?7$",
+                              r"^ \.\. \.\. \.\.0x0000000080000000: .*pa 0x0000000080000000 flags 0x4?b$")
+                qemu.execute("pgtbltest", *kernel, r"^va 0x3FFFFFF000 .*pa 0x800[0-9A-F]+ ",
+                             "^print_pgtbl: OK$", "^ugetpid_test: OK$",
                              "^pgaccess_test: OK$", f"^kernel 2 MiB mappings: {count}$",
                              "^pgtbltest: all tests succeeded$", timeout=70)
                 if superpages:
                     qemu.execute("cowtest", "ALL COW TESTS PASSED", timeout=240)
-            elif group == "locks":
-                qemu.execute("kalloctest", *[f"^test{i} OK$" for i in range(1, 5)], timeout=300)
-                qemu.execute("rwlktest", "^rwlktest: 4/4 CPUs succeeded$", timeout=180)
-            elif group == "rw":
+            elif group in ("locks", "rw"):
+                if group == "locks":
+                    qemu.execute("kalloctest", *[f"^test{i} OK$" for i in range(1, 5)], timeout=300)
+                qemu.execute("rwlktest --solo", "^rwlktest: incomplete group rejected$", timeout=10)
                 qemu.execute("rwlktest", "^rwlktest: 4/4 CPUs succeeded$", timeout=180)
             elif group == "sched":
-                qemu.execute("mlfqtest", "^mlfqtest: OK$", timeout=80)
+                command = "schedclasstest" if sched == "classes" else "mlfqtest"
+                qemu.execute(command, f"^{command}: OK$", timeout=80)
             elif group == "fs":
-                qemu.execute("bigfile", "^wrote 65803 blocks$", "^bigfile done; ok$", timeout=600)
+                qemu.execute("bigfile", "^wrote 65803 blocks$", "^bigfile recreate and truncate: OK$",
+                             "^bigfile done; ok$", timeout=600)
             elif group == "regression":
                 qemu.execute("usertests -q", "^ALL TESTS PASSED$", timeout=900)
         finally:
@@ -123,9 +144,11 @@ def main():
     parser.add_argument("group", choices=["smoke", "paging", "locks", "rw", "sched", "fs", "regression"])
     parser.add_argument("--cpus", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--superpages", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--sched", choices=("mlfq", "classes"), default="mlfq")
     parser.add_argument("--log", type=Path, required=True)
     args = parser.parse_args()
-    run(args.group, args.cpus, args.superpages, args.log)
+    args.log.parent.mkdir(parents=True, exist_ok=True)
+    run(args.group, args.cpus, args.superpages, args.log, args.sched)
 
 
 if __name__ == "__main__":

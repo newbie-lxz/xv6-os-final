@@ -77,7 +77,8 @@ main(void)
     int grandchild = fork();
     check(grandchild >= 0, "sandbox child");
     if(grandchild == 0){
-      check(interpose(0, "README") == 0, "sandbox update");
+      check(interpose(1UL << SYS_mkdir, "README") == 0, "sandbox update");
+      check(mkdir("blocked") < 0, "sandbox second mask");
       check(open("README", O_RDONLY) < 0, "sandbox inheritance");
       exit(0);
     }

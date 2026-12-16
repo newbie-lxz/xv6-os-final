@@ -17,12 +17,12 @@ printint(int fd, long long xx, int base, int sgn)
 {
   char buf[20];
   int i, neg;
-  uint x;
+  uint64 x;
 
   neg = 0;
   if(sgn && xx < 0){
     neg = 1;
-    x = -xx;
+    x = 0UL - (uint64)xx; // Also handles the most negative signed value.
   } else {
     x = xx;
   }

@@ -56,6 +56,32 @@ main(void)
     printf("bigfile: EOF or cleanup failed\n");
     exit(1);
   }
+  // Recreate after unlink and cross the double-indirect boundary twice.
+  // On the second pass O_TRUNC must discard all previous mappings.
+  for(int pass = 0; pass < 2; pass++){
+    fd = open("big.file", O_CREATE | O_RDWR | O_TRUNC);
+    struct stat st;
+    if(fd < 0 || fstat(fd, &st) < 0 || st.size != 0)
+      exit(1);
+    memset(data, pass + 1, sizeof(data));
+    for(int block = 0; block < NDIRECT + NINDIRECT + 1; block += BATCH)
+      if(write(fd, data, sizeof(data)) != sizeof(data))
+        exit(1);
+    close(fd);
+    fd = open("big.file", O_RDONLY);
+    if(fd < 0)
+      exit(1);
+    for(int block = 0; block < NDIRECT + NINDIRECT + 1; block += BATCH){
+      memset(data, 0, sizeof(data));
+      if(read(fd, data, sizeof(data)) != sizeof(data) ||
+         data[BATCH-1][0] != (pass+1) * 0x01010101U)
+        exit(1);
+    }
+    close(fd);
+  }
+  if(unlink("big.file") < 0)
+    exit(1);
+  printf("bigfile recreate and truncate: OK\n");
   printf("bigfile done; ok\n");
   exit(0);
 }

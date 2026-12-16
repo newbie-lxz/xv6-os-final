@@ -4,25 +4,37 @@
 #include "spinlock.h"
 #include "defs.h"
 
-uint rwtest_completed[NCPU];
-static uint running;
+enum { WORKERS = 4 };
+static uint running, finished, barrier;
 
 static int
 rwtest_enter(int cpu)
 {
-  return (__atomic_fetch_or(&running, 1U << cpu, __ATOMIC_ACQ_REL) & (1U << cpu)) == 0;
+  uint bit = 1U << cpu;
+  if(__atomic_fetch_or(&running, bit, __ATOMIC_ACQ_REL) & bit)
+    return 0;
+
+  // No test locks are held here. Bound admission even when a worker is
+  // missing. Once all four arrive, the first barrier keeps them together.
+  uint64 start = r_time();
+  for(;;){
+    uint mask = __atomic_load_n(&running, __ATOMIC_ACQUIRE);
+    if(mask == (1U << WORKERS) - 1)
+      return 1;
+    // QEMU virt timebase is 10 MHz. Withdraw only from an incomplete group.
+    if(r_time() - start >= 10000000 &&
+       __atomic_compare_exchange_n(&running, &mask, mask & ~bit, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return 0;
+  }
 }
 
 // Test rwspinlock implementation.
 static void
 rwspinlock_test_step(uint step, const char *msg)
 {
-  static uint barrier;
-  const uint ncpu = 4;
-  extern uint rwtest_completed[NCPU];
-
   __atomic_fetch_add(&barrier, 1, __ATOMIC_ACQ_REL);
-  while (__atomic_load_n(&barrier, __ATOMIC_RELAXED) < ncpu * (step + rwtest_completed[cpuid()])) {
+  while (__atomic_load_n(&barrier, __ATOMIC_ACQUIRE) < WORKERS * step) {
     // spin
   }
 
@@ -49,7 +61,7 @@ sys_rwlktest()
 
   push_off();
   int id = cpuid();
-  if(id >= 4 || !rwtest_enter(id)){
+  if(id >= WORKERS || !rwtest_enter(id)){
     pop_off();
     return -1;
   }
@@ -243,8 +255,13 @@ sys_rwlktest()
   rwspinlock_test_step(++step, "done");
 
   printf("rwspinlock_test(%d): %d\n", id, r);
-  rwtest_completed[id] += step;
-  __atomic_fetch_and(&running, ~(1U << id), __ATOMIC_RELEASE);
+  // Keep all slots occupied until the last CPU has left the final barrier.
+  // Otherwise a new worker could count CPUs from the previous group.
+  if(__atomic_add_fetch(&finished, 1, __ATOMIC_ACQ_REL) == WORKERS){
+    __atomic_store_n(&barrier, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&finished, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&running, 0, __ATOMIC_RELEASE);
+  }
   pop_off();
 
   return r;

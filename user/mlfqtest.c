@@ -26,6 +26,71 @@ worker(int cpu, int report)
   return after.boosts == 0;
 }
 
+static void
+check(int ok, const char *what)
+{
+  if(!ok){
+    fprintf(2, "mlfqtest: FAIL %s\n", what);
+    exit(1);
+  }
+}
+
+// Pin both processes to hart 0, where uptime and the scheduler use the same
+// clock. Wake a blocked Q0 reader from Q2 or Q0 without voluntarily yielding.
+static void
+compete(int level)
+{
+  int go[2], report[2], status;
+  check(pipe(go) == 0 && pipe(report) == 0, "pipes");
+  int pid = fork();
+  check(pid >= 0, "fork");
+  if(pid == 0){
+    close(go[1]);
+    close(report[0]);
+    uint start;
+    check(cpupin(0) == 0 && setpriority(0) == 0, "reader setup");
+    check(write(report[1], "r", 1) == 1, "ready");
+    check(read(go[0], &start, sizeof(start)) == sizeof(start), "wake");
+    uint delay = (uint)uptime() - start;
+    // Stay runnable through both Q0 and Q1 time slices in the peer test.
+    if(level == 0)
+      while((uint)uptime() - start < 12)
+        ;
+    check(write(report[1], &delay, sizeof(delay)) == sizeof(delay), "report");
+    exit(0);
+  }
+  close(go[0]);
+  close(report[1]);
+  char ready;
+  check(read(report[0], &ready, 1) == 1, "reader ready");
+  // Keep this short measurement clear of the periodic priority boost.
+  uint phase = (uint)uptime() % MLFQ_BOOST_TICKS;
+  if(phase + 16 >= MLFQ_BOOST_TICKS)
+    pause(MLFQ_BOOST_TICKS - phase);
+  pause(1);
+  check(setpriority(level) == 0, "writer setup");
+  struct schedinfo before, after;
+  check(schedinfo(&before) == 0, "before");
+  uint start = uptime(), delay;
+  check(write(go[1], &start, sizeof(start)) == sizeof(start), "release");
+  while((uint)uptime() - start < (level == 0 ? 12 : 4))
+    ;
+  check(schedinfo(&after) == 0, "after");
+  check(read(report[0], &delay, sizeof(delay)) == sizeof(delay), "result");
+  close(go[1]);
+  close(report[0]);
+  check(wait(&status) == pid && status == 0, "reader exit");
+  if(level == 0){
+    uint q0 = after.ticks[0] - before.ticks[0];
+    uint q1 = after.ticks[1] - before.ticks[1];
+    printf("Q0 peer delay %d, writer Q0/Q1 ticks %d/%d\n", delay, q0, q1);
+    check(delay == 2 && q0 == 2 && q1 == 4, "same-level rotation");
+  } else {
+    printf("Q0 wakeup from Q2 after %d tick(s)\n", delay);
+    check(delay <= 1, "priority preemption");
+  }
+}
+
 int
 main(void)
 {
@@ -69,6 +134,9 @@ main(void)
   }
   if(failed || ncpu == 0)
     exit(1);
+  check(cpupin(0) == 0, "pin");
+  compete(2);
+  compete(0);
   printf("mlfqtest: OK\n");
   exit(0);
 }

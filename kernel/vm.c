@@ -7,6 +7,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "vm.h"
 
 /*
  * the kernel's page table.
@@ -588,18 +589,22 @@ sys_pgpte(void)
 uint64
 sys_vmprint(void)
 {
-  vmprint(myproc()->pagetable);
+  vmprint(kernel_pagetable);
   return 0;
 }
 
 uint64
 sys_kpgtbl(void)
 {
-  int verbose;
-  argint(0, &verbose);
-  if(verbose)
+  int mode;
+  argint(0, &mode);
+  if(mode == KPT_USER)
+    return vmprint(myproc()->pagetable);
+  if(mode == KPT_PRINT)
     return vmprint(kernel_pagetable);
-  return print_pt(kernel_pagetable, 0, 2, 0);
+  if(mode == KPT_COUNT)
+    return print_pt(kernel_pagetable, 0, 2, 0);
+  return -1;
 }
 
 uint64

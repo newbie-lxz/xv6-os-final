@@ -65,9 +65,11 @@ ugetpid_test()
 
   for (i = 0; i < 64; i++) {
     int ret = fork();
-    if (ret != 0) {
-      wait(&ret);
-      if (ret != 0)
+    if(ret < 0)
+      err("fork");
+    if(ret != 0){
+      int status;
+      if(wait(&status) != ret || status != 0)
         exit(1);
       continue;
     }
@@ -82,8 +84,14 @@ void
 print_kpgtbl()
 {
   printf("print_kpgtbl starting\n");
-  vmprint();
-  int large = kpgtbl(KERNEL_SUPERPAGES);
+  if(kpgtbl(KPT_USER) < 0)
+    err("user page table");
+#if KERNEL_SUPERPAGES
+  // Avoid dumping tens of thousands of 4 KiB mappings in small-page mode.
+  if(vmprint() < 0)
+    err("kernel page table");
+#endif
+  int large = kpgtbl(KPT_COUNT);
   printf("kernel 2 MiB mappings: %d\n", large);
 #if KERNEL_SUPERPAGES
   if(large <= 0)
@@ -99,20 +107,24 @@ void
 test_access(void)
 {
   testname = "pgaccess";
-  char *heap = sbrk(4 * PGSIZE);
+  char *heap = sbrk(11 * PGSIZE);
   if(heap == SBRK_ERROR)
     err("sbrk");
   volatile char *pages = (void*)PGROUNDUP((uint64)heap);
-  unsigned char mask = 0;
-  if(pgaccess((void*)pages, 3, &mask) || mask)
+  // The third byte is a sentinel. Ten pages require exactly two bytes.
+  unsigned char mask[3] = {0xff, 0xff, 0xa5};
+  if(pgaccess((void*)pages, 10, mask) || mask[0] || mask[1] || mask[2] != 0xa5)
     err("initial access bits");
   pages[0] = 10;
-  pages[2 * PGSIZE] = 20;
-  if(pgaccess((void*)pages, 3, &mask) || mask != 5)
+  pages[3 * PGSIZE] = 20;
+  pages[8 * PGSIZE] = 30;
+  if(pgaccess((void*)pages, 10, mask) || mask[0] != 9 || mask[1] != 1 || mask[2] != 0xa5)
     err("access bits");
-  if(pgaccess((void*)pages, 3, &mask) || mask)
+  if(pgaccess((void*)pages, 10, mask) || mask[0] || mask[1] || mask[2] != 0xa5)
     err("clear access bits");
-  if(sbrk(-4 * PGSIZE) == SBRK_ERROR)
+  if(pgaccess((void*)MAXVA, 1, mask) != -1 || pgaccess((void*)pages, 0, mask) != -1)
+    err("invalid range");
+  if(sbrk(-11 * PGSIZE) == SBRK_ERROR)
     err("shrink");
   printf("pgaccess_test: OK\n");
 }
