@@ -7,6 +7,9 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 
 /*
  * the kernel's page table.
@@ -421,6 +424,7 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     if(n > len)
       n = len;
     memmove((void *)(pa0 + (dstva - va0)), src, n);
+    *pte |= PTE_D;  // Kernel copies bypass the user PTE dirty bit.
 
     len -= n;
     src += n;
@@ -444,7 +448,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
       return -1;
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+      if((pa0 = vmfault(pagetable, va0, 1)) == 0) {
         return -1;
       }
     }
@@ -510,15 +514,99 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
+// Translate mmap PROT_* flags into PTE permission bits.
+int
+prot2pte(int prot)
+{
+  int perm = PTE_U;
+  if(prot & PROT_READ)
+    perm |= PTE_R;
+  if(prot & PROT_WRITE)
+    perm |= PTE_R | PTE_W;  // RISC-V forbids W without R
+  if(prot & PROT_EXEC)
+    perm |= PTE_X;
+  return perm;
+}
+
+// Write back the dirty pages of [va, va+len) (va aligned, len a multiple
+// of PGSIZE) to ip, starting at file offset foff. Caller must not hold ip's
+// sleeplock. Returns 0 on success, -1 on error.
+int
+vmwriteback(pagetable_t pagetable, uint64 va, uint64 len, uint64 foff, struct inode *ip)
+{
+  // Bound each filesystem transaction even for large mappings.
+  for(uint64 a = va; a < va + len; a += PGSIZE){
+    pte_t *pte = walk(pagetable, a, 0);
+    if(!pte || (*pte & (PTE_V | PTE_D)) != (PTE_V | PTE_D))
+      continue;
+    uint64 off = foff + (a - va);
+    begin_op();
+    ilock(ip);
+    uint n = off >= ip->size ? 0 : ip->size - off;
+    if(n > PGSIZE)
+      n = PGSIZE;
+    int ok = !n || writei(ip, 0, PTE2PA(*pte), off, n) == (int)n;
+    iunlock(ip);
+    end_op();
+    if(!ok)
+      return -1;
+  }
+  return 0;
+}
+
 uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
   uint64 mem;
   struct proc *p = myproc();
 
-  if(!p || p->pagetable != pagetable || va >= p->sz || va >= USYSCALL)
+  if(!p || p->pagetable != pagetable)
     return 0;
   va = PGROUNDDOWN(va);
+
+  // File-backed mmap region: lazily load the page from the file on
+  // first access. VMAs live in [p->sz, USYSCALL), so an address there
+  // is never part of the lazy heap handled below.
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used && va >= p->vmas[i].addr && va < p->vmas[i].addr + p->vmas[i].len){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(v){
+    if(va >= USYSCALL)
+      return 0;
+    pte_t *pte = walk(pagetable, va, 0);
+    if(pte && (*pte & PTE_V)){
+      // Write fault on a copy-on-write page (MAP_PRIVATE mapping after fork).
+      if(!read && (*pte & (PTE_U | PTE_COW)) == (PTE_U | PTE_COW))
+        return cowwrite(pte);
+      return 0;
+    }
+    if(!read && (v->prot & PROT_WRITE) == 0)
+      return 0;  // write to a read-only mapping
+    mem = (uint64) kalloc();
+    if(mem == 0)
+      return 0;
+    memset((void *) mem, 0, PGSIZE);
+    uint off = v->offset + (va - v->addr);
+    ilock(v->file->ip);
+    int nr = readi(v->file->ip, 0, mem, off, PGSIZE);
+    iunlock(v->file->ip);
+    if(nr < 0){
+      kfree((void *)mem);
+      return 0;
+    }
+    if(mappages(pagetable, va, PGSIZE, mem, prot2pte(v->prot)) != 0){
+      kfree((void *) mem);
+      return 0;
+    }
+    return mem;
+  }
+
+  if(va >= p->sz || va >= USYSCALL)
+    return 0;
   pte_t *pte = walk(pagetable, va, 0);
   if(pte && (*pte & PTE_V)){
     if(!read && (*pte & (PTE_U | PTE_COW)) == (PTE_U | PTE_COW))

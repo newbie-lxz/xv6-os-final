@@ -6,6 +6,11 @@
 #include "proc.h"
 #include "defs.h"
 #include "elf.h"
+#if SECURITY
+#include "exec_integrity.h"
+#include "audit.h"
+#include "syscall.h"
+#endif
 
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
@@ -37,12 +42,33 @@ kexec(char *path, char **argv)
 
   begin_op();
 
+#if SECURITY
+  // Retain the very same inode lock through the final loadseg().
+  enum integrity_result result;
+  ip = exec_lookup_locked(path, 1, &result);
+  if(ip == 0){
+    end_op();
+    return -1;
+  }
+  if(result != INTEGRITY_OK && result != INTEGRITY_NO_ENTRY){
+    iunlockput(ip);
+    end_op();
+    if(result == INTEGRITY_ACCESS_DENIED){
+      printf("exec: permission denied\n");
+      return -1;
+    }
+    audit_mark(AUDIT_EXEC_INTEGRITY);
+    printf("exec integrity: denied pid=%d reason=%s\n", p->pid, integrity_status(result));
+    return -1;
+  }
+#else
   // Open the executable file.
   if((ip = namei(path)) == 0){
     end_op();
     return -1;
   }
   ilock(ip);
+#endif
 
   // Read the ELF header.
   if(readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf))
@@ -130,6 +156,8 @@ kexec(char *path, char **argv)
   // Commit to the user image.
   oldpagetable = p->pagetable;
   p->alarm_interval = p->alarm_elapsed = p->alarm_active = 0;
+  // exec replaces the address space: all mmap regions die with it.
+  vma_clear(p);
   p->pagetable = pagetable;
   p->sz = sz;
   p->trapframe->epc = elf.entry;  // initial program counter = main

@@ -27,6 +27,11 @@ struct inode {
   short nlink;
   uint size;
   uint addrs[NDIRECT+2];
+#if SECURITY
+  ushort uid;
+  ushort gid;
+  ushort mode;
+#endif
 };
 
 // map major device number to device functions.

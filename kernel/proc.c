@@ -6,6 +6,17 @@
 #include "proc.h"
 #include "defs.h"
 #include "schedinfo.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
+#if SECURITY
+#include "boot_integrity.h"
+#include "audit.h"
+#endif
+#if INTEGRITY_SELFTEST
+void integrity_selftest(void);
+#endif
 #ifdef SCHED_CLASSES
 #include "schedclass.h"
 #endif
@@ -151,6 +162,8 @@ found:
   p->priority = 0;
   p->slice_used = 0;
   p->pincpu = -1;
+  memset(p->vmas, 0, sizeof(p->vmas));
+  p->mmap_hint = USYSCALL;
 #ifdef SCHED_CLASSES
   p->vruntime = 0;
 #else
@@ -158,6 +171,11 @@ found:
 #endif
   p->sched_boosts = 0;
   memset(p->sched_ticks, 0, sizeof(p->sched_ticks));
+#if SECURITY
+  p->uid = p->gid = 0;
+  p->audit_pending = AUDIT_NONE;
+  p->sandbox_readonly = 0;
+#endif
   p->trace_mask = 0;
   p->sandbox_mask = 0;
   p->sandbox_path[0] = 0;
@@ -217,6 +235,11 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+#if SECURITY
+  p->uid = p->gid = 0;
+  p->audit_pending = AUDIT_NONE;
+  p->sandbox_readonly = 0;
+#endif
   p->state = UNUSED;
 }
 
@@ -308,6 +331,44 @@ growproc(int n)
   return 0;
 }
 
+// uvmcopy covers only [0, sz). VMA pages live above the heap.
+// Share resident pages, using the existing COW handler for private writes.
+// Leave absent pages lazy and defer filedup until every mapping succeeds.
+static int
+vma_fork(struct proc *p, struct proc *np)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(!v->used)
+      continue;
+    for(uint64 a = v->addr; a < v->addr + v->len; a += PGSIZE){
+      pte_t *pte = walk(p->pagetable, a, 0);
+      if(!pte || !(*pte & PTE_V))
+        continue;
+      uint64 pa = PTE2PA(*pte);
+      uint flags = PTE_FLAGS(*pte);
+      if(v->flags == MAP_PRIVATE && (flags & PTE_W)){
+        flags = (flags & ~PTE_W) | PTE_COW;
+        *pte = PA2PTE(pa) | flags;
+      }
+      if(mappages(np->pagetable, a, PGSIZE, pa, flags) < 0){
+        // No file references have been duplicated yet. Parent COW pages
+        // with one reference regain write access on the next write.
+        for(int j = 0; j <= i; j++){
+          struct vma *old = &p->vmas[j];
+          if(old->used)
+            uvmunmap(np->pagetable, old->addr, old->len / PGSIZE, 1);
+        }
+        sfence_vma();
+        return -1;
+      }
+      kref(pa);
+    }
+  }
+  sfence_vma();
+  return 0;
+}
+
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
 int
@@ -329,6 +390,23 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+  if(vma_fork(p, np) < 0){
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
+  for(i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      np->vmas[i] = p->vmas[i];
+      filedup(np->vmas[i].file);
+    }
+  }
+  np->mmap_hint = p->mmap_hint;
+#if SECURITY
+  np->uid = p->uid;
+  np->gid = p->gid;
+  np->sandbox_readonly = p->sandbox_readonly;
+#endif
   np->trace_mask = p->trace_mask;
   np->sandbox_mask = p->sandbox_mask;
   safestrcpy(np->sandbox_path, p->sandbox_path, sizeof(np->sandbox_path));
@@ -386,6 +464,25 @@ reparent(struct proc *p)
   }
 }
 
+// Tear down every mmap region of p: write back dirty pages of shared
+// mappings, unmap the pages, and drop the file references. Called from
+// exit and exec.
+void
+vma_clear(struct proc *p)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(!v->used)
+      continue;
+    if(v->flags & MAP_SHARED)
+      vmwriteback(p->pagetable, v->addr, v->len, v->offset, v->file->ip);
+    uvmunmap(p->pagetable, v->addr, v->len / PGSIZE, 1);
+    fileclose(v->file);
+    v->used = 0;
+  }
+  p->mmap_hint = USYSCALL;
+}
+
 // Exit the current process.  Does not return.
 // An exited process remains in the zombie state
 // until its parent calls wait().
@@ -400,6 +497,8 @@ kexit(int status)
 #ifdef LAB_NET
   net_exit(p->pid);
 #endif
+
+  vma_clear(p);
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
@@ -701,6 +800,13 @@ forkret(void)
     // regular process (e.g., because it calls sleep), and thus cannot
     // be run from main().
     fsinit(ROOTDEV);
+#if SECURITY
+    if(boot_integrity_check() != 0)
+      panic("boot integrity check failed");
+#endif
+#if INTEGRITY_SELFTEST
+    integrity_selftest();
+#endif
 
     first = 0;
     // ensure other cores see first=0.
@@ -777,10 +883,31 @@ int
 kkill(int pid)
 {
   struct proc *p;
+#if SECURITY
+  // Unused process slots have pid 0, which is never a valid target.
+  if(pid <= 0)
+    return -1;
+  struct proc *caller = myproc();
+#endif
 
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
     if(p->pid == pid){
+#if SECURITY
+      // UID authorization, decided while holding the target's lock.
+      // UID 0 may kill any process; otherwise only a same-UID target is
+      // permitted (a non-zero caller can never match a UID-0 target, so
+      // ordinary users are denied against admin processes as well).
+      // sys_dropidentity updates uid/gid under p->lock, which makes this
+      // read of p->uid consistent with a concurrent identity change. The
+      // caller's uid is stable: it is myproc(), which cannot concurrently
+      // run dropidentity on itself while executing this syscall.
+      if(caller->uid != 0 && caller->uid != p->uid){
+        release(&p->lock);
+        audit_mark(AUDIT_PROCESS_ACCESS);
+        return -1;
+      }
+#endif
       p->killed = 1;
       if(p->state == SLEEPING){
         // Wake process from sleep().

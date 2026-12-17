@@ -75,7 +75,7 @@ def main():
         dev="tulip,netdev=labnet,bus=pcie.0,addr=1,mac=52:54:00:12:34:56"
         argv=("qemu-system-riscv64 -machine virt -bios none -kernel kernel/kernel "
               "-m 128M -smp 4 -nographic -snapshot -global virtio-mmio.force-legacy=false "
-              "-drive file=fs.img,if=none,format=raw,id=x0 "
+              f"-drive file={os.environ.get('NET_TEST_IMAGE', 'fs.img')},if=none,format=raw,id=x0 "
               "-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0").split()
         argv+=["-netdev",backend,"-device",dev,"-object",
                "filter-dump,id=cap,netdev=labnet,file="+str(out/"packets.pcap")]

@@ -170,6 +170,9 @@ int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
+int             prot2pte(int);
+int             vmwriteback(pagetable_t, uint64, uint64, uint64, struct inode*);
+void            vma_clear(struct proc*);
 
 // plic.c
 void            plicinit(void);

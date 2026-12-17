@@ -8,6 +8,11 @@ struct stat {
   short type;  // Type of file
   short nlink; // Number of links to file
   uint64 size; // Size of file in bytes
+#if SECURITY
+  ushort uid;
+  ushort gid;
+  ushort mode;
+#endif
 };
 
 #define T_SYMLINK 4

@@ -22,7 +22,11 @@ struct superblock {
   uint bmapstart;    // Block number of first free map block
 };
 
-#define FSMAGIC 0x10203041  // double-indirect inode layout
+#if SECURITY
+#define FSMAGIC 0x10203042
+#else
+#define FSMAGIC 0x10203041
+#endif
 
 #define NDIRECT 11
 #define NINDIRECT (BSIZE / sizeof(uint))
@@ -36,7 +40,21 @@ struct dinode {
   short nlink;          // Number of links to inode in file system
   uint size;            // Size of file (bytes)
   uint addrs[NDIRECT+2];   // Data block addresses
+#if SECURITY
+  ushort uid;
+  ushort gid;
+  ushort mode;
+  uchar reserved[58];
+#endif
 };
+
+#if SECURITY
+_Static_assert(__builtin_offsetof(struct dinode, uid) == 64, "disk metadata offset");
+_Static_assert(sizeof(struct dinode) == 128, "enhanced disk inode size");
+#else
+_Static_assert(sizeof(struct dinode) == 64, "legacy disk inode size");
+#endif
+_Static_assert(BSIZE % sizeof(struct dinode) == 0, "disk inodes must fit in a block");
 
 // Inodes per block.
 #define IPB           (BSIZE / sizeof(struct dinode))

@@ -4,7 +4,12 @@
 
 KERNEL_SUPERPAGES ?= 1
 SCHED ?= mlfq
+SECURITY ?= 0
+SHA256_SELFTEST ?= 0
+MANIFEST_SELFTEST ?= 0
+INTEGRITY_SELFTEST ?= 0
 GRADE ?= integration
+TEST_GROUPS ?= smoke mmap paging sched locks fs regression
 K=kernel
 U=user
 
@@ -31,6 +36,39 @@ OBJS = \
   $K/kernelvec.o \
   $K/plic.o \
   $K/virtio_disk.o
+
+ifeq ($(SECURITY),1)
+OBJS += $K/audit.o $K/sha256.o $K/manifest.o $K/integrity.o $K/boot_integrity.o $K/exec_integrity.o
+else ifneq ($(SECURITY),0)
+$(error SECURITY must be 0 or 1)
+endif
+
+ifeq ($(SHA256_SELFTEST),1)
+ifneq ($(SECURITY),1)
+$(error SHA256_SELFTEST=1 requires SECURITY=1)
+endif
+OBJS += $K/sha256_test.o
+else ifneq ($(SHA256_SELFTEST),0)
+$(error SHA256_SELFTEST must be 0 or 1)
+endif
+
+ifeq ($(MANIFEST_SELFTEST),1)
+ifneq ($(SECURITY),1)
+$(error MANIFEST_SELFTEST=1 requires SECURITY=1)
+endif
+OBJS += $K/manifest_test.o
+else ifneq ($(MANIFEST_SELFTEST),0)
+$(error MANIFEST_SELFTEST must be 0 or 1)
+endif
+
+ifeq ($(INTEGRITY_SELFTEST),1)
+ifneq ($(SECURITY),1)
+$(error INTEGRITY_SELFTEST=1 requires SECURITY=1)
+endif
+OBJS += $K/integrity_test.o
+else ifneq ($(INTEGRITY_SELFTEST),0)
+$(error INTEGRITY_SELFTEST must be 0 or 1)
+endif
 
 ifeq ($(SCHED),classes)
 OBJS += $K/schedclass.o
@@ -167,7 +205,10 @@ $U/_forktest: $U/forktest.o $(ULIB)
 	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
 
 mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
-	gcc $(XCFLAGS) -Werror -Wall -I. -o mkfs/mkfs mkfs/mkfs.c
+	gcc $(XCFLAGS) -DSECURITY=0 -Werror -Wall -I. -o $@ $<
+
+mkfs/mkfs-sec: mkfs/mkfs.c $K/fs.h $K/param.h $K/elf.h
+	gcc $(XCFLAGS) -DSECURITY=1 -Werror -Wall -I. -o $@ $<
 
 # Prevent deletion of intermediate files, e.g. cat.o, after first build, so
 # that disk image changes after first build are persistent until clean.  More
@@ -205,7 +246,9 @@ UPROGS += \
 	$U/_cowtest \
 	$U/_find \
 	$U/_kalloctest \
+	$U/_killauthtest \
 	$U/_memdump \
+	$U/_mmaptest \
 	$U/_mlfqtest \
 	$U/_ostest \
 	$U/_pgtbltest \
@@ -226,22 +269,39 @@ ifeq ($(NET),1)
 UPROGS += $U/_nettest
 endif
 
+ifeq ($(SECURITY),1)
+UPROGS += $U/_audittest $U/_verify $U/_whoami $U/_runas $U/_identitytest \
+          $U/_chmod $U/_chown $U/_metadatatest $U/_accesstest \
+          $U/_srun $U/_sandboxtest $U/_auditlog $U/_secstat $U/_auditcheck
+FS_IMAGE := fs-sec.img
+MKFS := mkfs/mkfs-sec
+else
+FS_IMAGE := fs.img
+MKFS := mkfs/mkfs
+endif
+
 UEXTRA = user/findtest.sh user/sixfive.txt
 
-fs.img: mkfs/mkfs README $(UEXTRA) $(UPROGS)
-	mkfs/mkfs $@.tmp README $(UEXTRA) $(UPROGS)
+$(FS_IMAGE): $(MKFS) README $(UEXTRA) $(UPROGS)
+	$(MKFS) $@.tmp README $(UEXTRA) $(UPROGS)
 	mv -f $@.tmp $@
 
-newfs.img: 
-	-mv -f fs.img fs.img.bk
+.PHONY: newfs.img qemu qemu-fs qemu-gdb
+newfs.img:
+	@if test -f "$(FS_IMAGE)"; then mv -f "$(FS_IMAGE)" "$(FS_IMAGE).bk"; fi
 
 -include kernel/*.d user/*.d
 
 clean:
 	rm -rf *.tex *.dvi *.idx *.aux *.log *.ind *.ilg *.dSYM *.zip *.pcap \
 	*/*.o */*.d */*.asm */*.sym \
-	$K/kernel fs.img fs.img.tmp $K/_sched-mlfq $K/_sched-classes $U/_schedclasstest $U/_nettest $K/_net-0 $K/_net-1 \
-	mkfs/mkfs .gdbinit \
+	$K/kernel $(FS_IMAGE) $(FS_IMAGE).tmp $K/_sched-mlfq $K/_sched-classes $U/_schedclasstest $U/_nettest $K/_net-0 $K/_net-1 \
+	$K/_security-0 $K/_security-1 $U/_audittest $U/_verify $U/_whoami $U/_runas $U/_identitytest \
+	$U/_chmod $U/_chown $U/_metadatatest $U/_accesstest $U/_srun $U/_sandboxtest $(MKFS) .gdbinit \
+	$U/_auditlog $U/_secstat $U/_auditcheck \
+	$K/_sha256-selftest-0 $K/_sha256-selftest-1 \
+	$K/_manifest_entries.inc $K/_manifest-selftest-0 $K/_manifest-selftest-1 \
+	$K/_integrity-selftest-0 $K/_integrity-selftest-1 \
         $U/usys.S \
 	$(UPROGS)
 
@@ -260,7 +320,8 @@ FWDPORT2 = $(shell expr `id -u` % 5000 + 30999)
 
 QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
 QEMUOPTS += -global virtio-mmio.force-legacy=false
-QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
+DISK_IMAGE = $(FS_IMAGE)
+QEMUOPTS += -drive file=$(DISK_IMAGE),if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
 
@@ -269,18 +330,21 @@ QEMUOPTS += -netdev user,id=labnet,restrict=on,hostfwd=udp:127.0.0.1:$(FWDPORT1)
 QEMUOPTS += -device tulip,netdev=labnet,bus=pcie.0,addr=1,mac=52:54:00:12:34:56
 endif
 
-# makes a new fs.img
-qemu: check-qemu-version newfs.img $K/kernel fs.img
+# Back up and rebuild the selected image before launching QEMU.
+qemu: check-qemu-version $K/kernel newfs.img
+	$(MAKE) --no-print-directory $(FS_IMAGE)
 	$(QEMU) $(QEMUOPTS)
 
-# runs with existing fs.img, if present
-qemu-fs: check-qemu-version $K/kernel fs.img
+# Reuse the selected writable image across boots.
+qemu-fs: check-qemu-version $K/kernel
+	@test -f "$(FS_IMAGE)" || $(MAKE) --no-print-directory $(FS_IMAGE)
 	$(QEMU) $(QEMUOPTS)
 
 .gdbinit: .gdbinit.tmpl-riscv
 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@
 
-qemu-gdb: $K/kernel .gdbinit fs.img
+qemu-gdb: $K/kernel .gdbinit
+	@test -f "$(FS_IMAGE)" || $(MAKE) --no-print-directory $(FS_IMAGE)
 	@echo "*** Now run 'gdb' in another window." 1>&2
 	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
 
@@ -296,13 +360,58 @@ endif
 print-gdbport:
 	@echo $(GDBPORT)
 
+.PHONY: grade-security grade-sha256 grade-manifest grade-integrity grade-boot-integrity grade-exec-integrity grade-identity grade-metadata grade-access
+.PHONY: grade-sandbox grade-audit grade-killauth
+grade-security:
+	$(MAKE) --no-print-directory grade GRADE=integration SECURITY=1 TEST_GROUPS=security
+
+grade-sha256:
+	$(MAKE) --no-print-directory grade GRADE=integration SECURITY=1 TEST_GROUPS=sha256
+
+grade-manifest:
+	$(MAKE) --no-print-directory grade GRADE=integration SECURITY=1 TEST_GROUPS=manifest
+
+grade-integrity:
+	$(MAKE) --no-print-directory grade GRADE=integration SECURITY=1 TEST_GROUPS=integrity
+
+grade-identity:
+	python3 -B tests/identity_checks.py --cpus $(CPUS) --sched $(SCHED) \
+	  --superpages $(KERNEL_SUPERPAGES) --log-dir test-results/identity
+
+grade-access:
+	$(MAKE) --no-print-directory grade GRADE=integration SECURITY=1 TEST_GROUPS=access
+
+grade-sandbox:
+	python3 -B tests/sandbox_checks.py --cpus $(CPUS) --sched $(SCHED) \
+	  --superpages $(KERNEL_SUPERPAGES) --log-dir test-results/sandbox
+
+grade-audit:
+	python3 -B tests/audit_checks.py --cpus $(CPUS) --sched $(SCHED) \
+	  --superpages $(KERNEL_SUPERPAGES) --log-dir test-results/audit
+
+grade-killauth:
+	python3 -B tests/kill_auth_checks.py --cpus $(CPUS) --sched $(SCHED) \
+	  --superpages $(KERNEL_SUPERPAGES) --log-dir test-results/kill-auth
+
+grade-metadata:
+	python3 -B tests/metadata_checks.py --cpus $(CPUS) --sched $(SCHED) \
+	  --superpages $(KERNEL_SUPERPAGES) --log-dir test-results/metadata
+
+grade-exec-integrity:
+	python3 -B tests/exec_integrity_checks.py --cpus $(CPUS) --sched $(SCHED) \
+	  --superpages $(KERNEL_SUPERPAGES) --log-dir test-results/exec-integrity
+
+grade-boot-integrity:
+	python3 -B tests/boot_integrity_checks.py --cpus $(CPUS) --sched $(SCHED) \
+	  --superpages $(KERNEL_SUPERPAGES) --log-dir test-results/boot-integrity
+
 grade:
 ifeq ($(GRADE),integration)
 	@mkdir -p test-results
-	@set -e; for group in smoke paging sched locks fs regression; do \
-	  cpus=$(CPUS); [ "$$group" != fs ] || cpus=1; \
+	@set -e; for group in $(TEST_GROUPS); do \
+	  cpus=$(CPUS); case "$$group" in fs) cpus=1;; locks|rw) cpus=4;; esac; \
 	  python3 tests/integration.py $$group --cpus $$cpus \
-	    --superpages $(KERNEL_SUPERPAGES) --log test-results/$$group.log; \
+	    --security $(SECURITY) --sched $(SCHED) --superpages $(KERNEL_SUPERPAGES) --log test-results/$$group.log; \
 	done
 else
 	./grade-lab-$(GRADE) $(GRADEFLAGS)
@@ -353,7 +462,53 @@ $(sched_config):
 	touch $@
 sched_objects := $(patsubst %.c,%.o,$(wildcard $K/*.c))
 $(sched_objects): private CFLAGS += $(SCHED_FLAGS)
-$(sched_objects) fs.img: $(sched_config)
+$(sched_objects) $(FS_IMAGE): $(sched_config)
+
+# Invalidate security-dependent code and the guest program list on switches.
+security_config := $K/_security-$(SECURITY)
+$(security_config):
+	rm -f $K/_security-0 $K/_security-1
+	touch $@
+$(sched_objects): private CFLAGS += -DSECURITY=$(SECURITY)
+user_objects := $(patsubst %.c,%.o,$(wildcard $U/*.c)) $U/usys.o
+$(user_objects): private CFLAGS += -DSECURITY=$(SECURITY)
+$(sched_objects) $(user_objects) $(FS_IMAGE): $(security_config)
+
+# Toggling the boot self-test only changes main.o and the kernel link.
+sha256_test_config := $K/_sha256-selftest-$(SHA256_SELFTEST)
+$(sha256_test_config):
+	rm -f $K/_sha256-selftest-0 $K/_sha256-selftest-1
+	touch $@
+$K/main.o: private CFLAGS += -DSHA256_SELFTEST=$(SHA256_SELFTEST)
+$K/main.o: $(sha256_test_config)
+
+manifest_test_config := $K/_manifest-selftest-$(MANIFEST_SELFTEST)
+$(manifest_test_config):
+	rm -f $K/_manifest-selftest-0 $K/_manifest-selftest-1
+	touch $@
+$K/main.o: private CFLAGS += -DMANIFEST_SELFTEST=$(MANIFEST_SELFTEST)
+$K/main.o: $(manifest_test_config)
+
+integrity_test_config := $K/_integrity-selftest-$(INTEGRITY_SELFTEST)
+$(integrity_test_config):
+	rm -f $K/_integrity-selftest-0 $K/_integrity-selftest-1
+	touch $@
+$K/proc.o: private CFLAGS += -DINTEGRITY_SELFTEST=$(INTEGRITY_SELFTEST)
+$K/proc.o: $(integrity_test_config)
+
+ifeq ($(SECURITY),1)
+# These are the same user ELF prerequisites that mkfs consumes for the enhanced image.
+$K/_manifest_entries.inc: tools/genmanifest.py conf/trusted.list $K/fs.h \
+                         Makefile $(wildcard conf/lab.mk) $(sched_config) $(security_config) $(UPROGS)
+	python3 -B tools/genmanifest.py --config conf/trusted.list --fs-header $K/fs.h --output $@ -- $(UPROGS)
+$K/manifest.o: $K/_manifest_entries.inc
+
+# A command-line UPROGS override must also validate membership on a warm build.
+ifeq ($(origin UPROGS),command line)
+.PHONY: check-overridden-uprogs
+$K/_manifest_entries.inc: check-overridden-uprogs
+endif
+endif
 
 # Rebuild the mapper and its guest check when the configuration changes.
 superpage_config := .kernel-superpages-$(KERNEL_SUPERPAGES)
@@ -367,14 +522,35 @@ net_config := $K/_net-$(NET)
 $(net_config):
 	rm -f $K/_net-0 $K/_net-1
 	touch $@
-$(sched_objects) $(ULIB) $(patsubst $U/_%,$U/%.o,$(UPROGS)) fs.img: $(net_config)
+$(sched_objects) $(ULIB) $(patsubst $U/_%,$U/%.o,$(UPROGS)) $(FS_IMAGE): $(net_config)
 
 .PHONY: test-net
 test-net:
-	$(MAKE) NET=1 $K/kernel fs.img
+	$(MAKE) NET=1 $K/kernel $(FS_IMAGE)
 	python3 tests/netcheck.py --selftest
-	python3 tests/netcheck.py
+	NET_TEST_IMAGE=$(FS_IMAGE) python3 tests/netcheck.py
 
 .PHONY: qemu-test
-qemu-test: check-qemu-version $K/kernel fs.img
+ifndef QEMU_TEST_IMAGE
+qemu-test: $(FS_IMAGE)
+endif
+QEMU_TEST_IMAGE ?= $(FS_IMAGE)
+qemu-test: check-qemu-version $K/kernel
+ifeq ($(QEMU_TEST_WRITABLE),1)
+qemu-test: private DISK_IMAGE = $(QEMU_TEST_IMAGE)
+qemu-test:
+	$(QEMU) $(QEMUOPTS)
+else
+# Some Linux sandboxes mount QEMU's snapshot directory read-only.
+ifeq ($(shell test -w /var/tmp && echo yes),yes)
+qemu-test: private DISK_IMAGE = $(QEMU_TEST_IMAGE)
+qemu-test:
 	$(QEMU) $(QEMUOPTS) -snapshot
+else
+qemu-test: private DISK_IMAGE = $$disk
+qemu-test:
+	@set -e; disk=$$(mktemp); trap 'rm -f "$$disk"' EXIT; \
+	  cp --reflink=auto --sparse=always "$(QEMU_TEST_IMAGE)" "$$disk"; \
+	  $(QEMU) $(QEMUOPTS)
+endif
+endif

@@ -58,10 +58,24 @@ entry("backtrace");
 entry("statistics");
 entry("schedinfo");
 entry("setpriority");
+entry("mmap");
+entry("munmap");
 
 print "#ifdef LAB_NET\n";
 entry("bind");
 entry("unbind");
 entry("send");
 entry("recv");
+print "#endif\n";
+
+print "#if SECURITY\n";
+entry("verify");
+entry("getidentity");
+entry("dropidentity");
+entry("chmod");
+entry("chown");
+entry("pathstat");
+entry("setsandbox");
+entry("auditread");
+entry("auditstat");
 print "#endif\n";

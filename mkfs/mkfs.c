@@ -10,6 +10,9 @@
 #include "kernel/fs.h"
 #include "kernel/stat.h"
 #include "kernel/param.h"
+#if SECURITY
+#include "kernel/elf.h"
+#endif
 
 #ifndef static_assert
 #define static_assert(a, b) do { switch (0) case 0: case (a): ; } while (0)
@@ -38,7 +41,7 @@ void wsect(uint, void*);
 void winode(uint, struct dinode*);
 void rinode(uint inum, struct dinode *ip);
 void rsect(uint sec, void *buf);
-uint ialloc(ushort type);
+uint ialloc(ushort type, ushort mode);
 void iappend(uint inum, void *p, int n);
 void die(const char *);
 
@@ -93,7 +96,7 @@ main(int argc, char *argv[])
   nmeta = 2 + nlog + ninodeblocks + nbitmap;
   nblocks = FSSIZE - nmeta;
 
-  sb.magic = FSMAGIC;
+  sb.magic = xint(FSMAGIC);
   sb.size = xint(FSSIZE);
   sb.nblocks = xint(nblocks);
   sb.ninodes = xint(NINODES);
@@ -114,7 +117,7 @@ main(int argc, char *argv[])
   memmove(buf, &sb, sizeof(sb));
   wsect(1, buf);
 
-  rootino = ialloc(T_DIR);
+  rootino = ialloc(T_DIR, 0755);
   assert(rootino == ROOTINO);
 
   bzero(&de, sizeof(de));
@@ -149,7 +152,17 @@ main(int argc, char *argv[])
 
     assert(strlen(shortname) <= DIRSIZ);
     
-    inum = ialloc(T_FILE);
+    ushort mode = 0644;
+#if SECURITY
+    // Recognize little-endian RISC-V ELF64 executables among mkfs inputs.
+    struct elfhdr header;
+    if(pread(fd, &header, sizeof(header), 0) == sizeof(header) &&
+       xint(header.magic) == ELF_MAGIC && memcmp(header.elf, "\2\1\1", 3) == 0 &&
+       xshort(header.type) == 2 && xshort(header.machine) == 243 &&
+       xint(header.version) == 1 && xshort(header.ehsize) == sizeof(header))
+      mode = 0755;
+#endif
+    inum = ialloc(T_FILE, mode);
 
     bzero(&de, sizeof(de));
     de.inum = xshort(inum);
@@ -220,7 +233,7 @@ rsect(uint sec, void *buf)
 }
 
 uint
-ialloc(ushort type)
+ialloc(ushort type, ushort mode)
 {
   uint inum = freeinode++;
   struct dinode din;
@@ -229,6 +242,9 @@ ialloc(ushort type)
   din.type = xshort(type);
   din.nlink = xshort(1);
   din.size = xint(0);
+#if SECURITY
+  din.mode = xshort(mode);
+#endif
   winode(inum, &din);
   return inum;
 }

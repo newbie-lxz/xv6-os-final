@@ -6,6 +6,23 @@
 #include "kernel/vm.h"
 #include "user/user.h"
 
+#if SECURITY
+int
+parseid(const char *s)
+{
+  int n = 0;
+  if(!*s)
+    return -1;
+  for(; *s; s++){
+    int digit = *s - '0';
+    if(digit < 0 || digit > 9 || n > (65534 - digit) / 10)
+      return -1;
+    n = n * 10 + digit;
+  }
+  return n;
+}
+#endif
+
 //
 // wrapper so that it's OK if main() does not call exit().
 //
