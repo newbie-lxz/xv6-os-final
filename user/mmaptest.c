@@ -6,6 +6,9 @@
 #include "kernel/types.h"
 #include "kernel/stat.h"
 #include "kernel/fcntl.h"
+#if SECURITY
+#include "kernel/sandbox.h"
+#endif
 #include "user/user.h"
 
 #define FILE1 "mmap_shared.txt"
@@ -186,6 +189,30 @@ main(void)
      readat(FILE1, 0) != 'F' || munmap(p, PGSZ) < 0)
     fail("shared fork and exit");
   printf("test7 shared fork and exit writeback ok\n");
+
+#if SECURITY
+  // A read-only sandbox may not keep or create a writable file mapping.
+  pid = fork();
+  if(pid < 0)
+    fail("sandbox fork");
+  if(pid == 0){
+    fd = open(FILE1, O_RDWR);
+    if(fd < 0)
+      exit(1);
+    p = mmap(0, PGSZ, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+    if(p == (char*)-1 || setsandbox(SANDBOX_READONLY) == 0)
+      exit(2);
+    if(munmap(p, PGSZ) < 0 || setsandbox(SANDBOX_READONLY) < 0)
+      exit(3);
+    if(mmap(0, PGSZ, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0) != (char*)-1)
+      exit(4);
+    close(fd);
+    exit(0);
+  }
+  if(wait(&status) != pid || status != 0)
+    fail("readonly sandbox");
+  printf("test8 read-only sandbox and shared mappings ok\n");
+#endif
 
   printf("mmaptest: all tests passed\n");
   exit(0);

@@ -2,6 +2,20 @@
 
 本仓库在任务一的集成系统上实现了课件任务五（报告第 2.3.4 节“任务四”）的安全增强。**体验安全功能请用 `make qemu SECURITY=1`**。直接运行 `make qemu` 启动默认版。
 
+## 完整集成版
+
+默认启用多级反馈队列和文件映射。网络、安全和调度类可在同一构建中启用。
+
+    make SCHED=classes SECURITY=1 NET=1 CPUS=4 qemu-test
+
+在 xv6 中分别运行 mmaptest、schedclasstest、ostest 和 audittest。需要主机配合的网络回显测试在退出 QEMU 后运行。以下命令在宿主机的仓库根目录执行。
+
+    make SCHED=classes SECURITY=1 test-net
+    make SCHED=classes SECURITY=1 NET=1 grade
+    make grade
+
+切换编译选项会重建相应镜像。需要保留的磁盘数据请先备份。
+
 ## 1. 启动与退出
 
 在 Ubuntu 或 WSL 的 Linux 终端中进入包含 `Makefile` 的项目根目录。安全增强版已在 Ubuntu 24.04.3、QEMU 8.2.2 和 RISC-V GCC 13.3.0 上验证。Makefile 要求 QEMU 7.2 或更高版本。若缺少工具，可在 Ubuntu 中安装：
