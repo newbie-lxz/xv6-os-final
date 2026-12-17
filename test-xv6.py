@@ -20,28 +20,14 @@ class QEMU(object):
 
     def __init__(self, reset=False):
         if reset:
-            self.build_xv6()
-            self.reset_fs()
-        q = ["make", "qemu"]
+            run(["make", "kernel/kernel"], check=True)
+        q = ["make", "qemu" if reset else "qemu-fs"]
         self.proc = subprocess.Popen(q, stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT)
         self.output = ""
         self.outbytes = bytearray()       
         time.sleep(1)
-
-    def reset_fs(self):
-        try:
-            run(["rm", "fs.img"], check=True)
-            run(["make", "fs.img"], check=True)
-        except subprocess.CalledProcessError as e:
-            print(f"Command failed with exit code {e.returncode}")
-
-    def build_xv6(self):
-        try:
-            run(["make", "kernel/kernel"], check=True)
-        except subprocess.CalledProcessError as e:
-            print(f"Command failed with exit code {e.returncode}")
 
     def save_output(self):
       try:

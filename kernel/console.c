@@ -20,6 +20,9 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "defs.h"
+#if SECURITY
+#include "audit.h"
+#endif
 #include "proc.h"
 
 #define BACKSPACE 0x100
@@ -144,6 +147,9 @@ consoleintr(int c)
   switch(c){
   case C('P'):  // Print process list.
     procdump();
+#if SECURITY
+    audit_summary();
+#endif
     break;
   case C('U'):  // Kill line.
     while(cons.e != cons.w &&

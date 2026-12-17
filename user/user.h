@@ -43,6 +43,18 @@ int backtrace(void);
 int statistics(void);
 int schedinfo(struct schedinfo*);
 int setpriority(int);
+struct identity;
+int getidentity(struct identity*);
+int dropidentity(int, int);
+int chmod(const char*, int);
+int chown(const char*, int, int);
+int pathstat(const char*, struct stat*);
+int setsandbox(int);
+struct audit_entry;
+struct audit_stats;
+int auditread(uint64, struct audit_entry*);
+int auditstat(struct audit_stats*);
+int verify(const char*);
 int ugetpid(void);
 
 // ulib.c
@@ -55,6 +67,7 @@ char* gets(char*, int max);
 uint strlen(const char*);
 void* memset(void*, int, uint);
 int atoi(const char*);
+int parseid(const char*);
 int memcmp(const void *, const void *, uint);
 void *memcpy(void *, const void *, uint);
 char* sbrk(int);

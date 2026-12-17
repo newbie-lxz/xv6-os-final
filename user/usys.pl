@@ -65,3 +65,15 @@ entry("unbind");
 entry("send");
 entry("recv");
 print "#endif\n";
+
+print "#if SECURITY\n";
+entry("verify");
+entry("getidentity");
+entry("dropidentity");
+entry("chmod");
+entry("chown");
+entry("pathstat");
+entry("setsandbox");
+entry("auditread");
+entry("auditstat");
+print "#endif\n";
