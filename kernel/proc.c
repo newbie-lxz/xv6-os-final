@@ -6,6 +6,10 @@
 #include "proc.h"
 #include "defs.h"
 #include "schedinfo.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 #if SECURITY
 #include "boot_integrity.h"
 #include "audit.h"
@@ -158,6 +162,8 @@ found:
   p->priority = 0;
   p->slice_used = 0;
   p->pincpu = -1;
+  memset(p->vmas, 0, sizeof(p->vmas));
+  p->mmap_hint = USYSCALL;
 #ifdef SCHED_CLASSES
   p->vruntime = 0;
 #else
@@ -346,6 +352,13 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+  for(i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      np->vmas[i] = p->vmas[i];
+      filedup(np->vmas[i].file);
+    }
+  }
+  np->mmap_hint = p->mmap_hint;
 #if SECURITY
   np->uid = p->uid;
   np->gid = p->gid;
@@ -408,6 +421,25 @@ reparent(struct proc *p)
   }
 }
 
+// Tear down every mmap region of p: write back dirty pages of shared
+// mappings, unmap the pages, and drop the file references. Called from
+// exit and exec.
+void
+vma_clear(struct proc *p)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(!v->used)
+      continue;
+    if(v->flags & MAP_SHARED)
+      vmwriteback(p->pagetable, v->addr, v->len, v->offset, v->file->ip);
+    uvmunmap(p->pagetable, v->addr, v->len / PGSIZE, 1);
+    fileclose(v->file);
+    v->used = 0;
+  }
+  p->mmap_hint = USYSCALL;
+}
+
 // Exit the current process.  Does not return.
 // An exited process remains in the zombie state
 // until its parent calls wait().
@@ -422,6 +454,8 @@ kexit(int status)
 #ifdef LAB_NET
   net_exit(p->pid);
 #endif
+
+  vma_clear(p);
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

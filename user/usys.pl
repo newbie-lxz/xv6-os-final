@@ -58,6 +58,8 @@ entry("backtrace");
 entry("statistics");
 entry("schedinfo");
 entry("setpriority");
+entry("mmap");
+entry("munmap");
 
 print "#ifdef LAB_NET\n";
 entry("bind");

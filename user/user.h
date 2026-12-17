@@ -56,6 +56,8 @@ int auditread(uint64, struct audit_entry*);
 int auditstat(struct audit_stats*);
 int verify(const char*);
 int ugetpid(void);
+void* mmap(void*, int, int, int, int, int);
+int munmap(void*, int);
 
 // ulib.c
 int stat(const char*, struct stat*);

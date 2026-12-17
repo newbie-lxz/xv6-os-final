@@ -248,6 +248,7 @@ UPROGS += \
 	$U/_kalloctest \
 	$U/_killauthtest \
 	$U/_memdump \
+	$U/_mmaptest \
 	$U/_mlfqtest \
 	$U/_ostest \
 	$U/_pgtbltest \

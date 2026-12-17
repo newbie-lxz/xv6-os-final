@@ -50,3 +50,5 @@
 #define SYS_setsandbox    50
 #define SYS_auditread     51
 #define SYS_auditstat     52
+#define SYS_mmap          53
+#define SYS_munmap        54

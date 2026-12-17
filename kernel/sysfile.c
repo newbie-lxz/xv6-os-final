@@ -726,3 +726,103 @@ sys_pipe(void)
   }
   return 0;
 }
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int len, prot, flags;
+  struct file *f;
+  uint64 offset;
+  struct proc *p = myproc();
+
+  argaddr(0, &addr);
+  argint(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  if(argfd(4, 0, &f) < 0)
+    return -1;
+  argaddr(5, &offset);
+
+  if(addr != 0 || len <= 0 || offset < 0 || offset % PGSIZE)
+    return -1;
+  if((flags & (MAP_SHARED|MAP_PRIVATE)) == 0 ||
+     (flags & (MAP_SHARED|MAP_PRIVATE)) == (MAP_SHARED|MAP_PRIVATE))
+    return -1;
+  if(f->type != FD_INODE)
+    return -1;
+  len = PGROUNDUP(len);
+
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(!p->vmas[i].used){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(v == 0 || p->mmap_hint < (uint64)len)
+    return -1;
+
+  // No physical pages are allocated here: pages are loaded lazily
+  // from the file on the first access (see vmfault in vm.c).
+  uint64 va = p->mmap_hint - len;
+  p->mmap_hint = va;
+
+  v->used = 1;
+  v->addr = va;
+  v->len = len;
+  v->prot = prot;
+  v->flags = flags;
+  v->file = filedup(f);
+  v->offset = offset;
+  return va;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int len;
+  struct proc *p = myproc();
+
+  argaddr(0, &addr);
+  argint(1, &len);
+  if(len <= 0 || addr % PGSIZE)
+    return -1;
+  len = PGROUNDUP(len);
+
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used && addr >= p->vmas[i].addr &&
+       addr + len <= p->vmas[i].addr + p->vmas[i].len){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+  if(v == 0)
+    return -1;
+
+  int fromstart = (addr == v->addr);
+  int fromend = (addr + len == v->addr + v->len);
+  if(!fromstart && !fromend)
+    return -1;  // splitting a region in the middle is not supported
+
+  if(v->flags & MAP_SHARED)
+    vmwriteback(p->pagetable, addr, len, v->offset + (addr - v->addr), v->file->ip);
+
+  uvmunmap(p->pagetable, addr, len / PGSIZE, 1);
+
+  if(fromstart && fromend){
+    fileclose(v->file);
+    v->used = 0;
+  } else if(fromstart){
+    v->addr += len;
+    v->offset += len;
+    v->len -= len;
+  } else {
+    v->len -= len;
+  }
+  if(addr == p->mmap_hint)
+    p->mmap_hint += len;
+  return 0;
+}
