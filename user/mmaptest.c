@@ -118,7 +118,8 @@ main(void)
     p[0] = 'K';   // triggers COW in the child
     exit(0);
   }
-  if(wait(0) < 0)
+  int status;
+  if(wait(&status) != pid || status != 0)
     fail("wait");
   if(p[0] != save0)
     fail("cow isolation");
@@ -142,6 +143,49 @@ main(void)
     fail("munmap rest");
   close(fd);
   printf("test5 partial ok: munmap from region start works\n");
+
+  // A private modification must be visible to the child at fork time.
+  // Check its exit status: a killed child must not count as a COW success.
+  fd = open(FILE2, O_RDONLY);
+  if(fd < 0)
+    fail("open readonly");
+  if(mmap(0, PGSZ, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0) != (char*)-1)
+    fail("readonly shared write");
+  p = mmap(0, PGSZ, PROT_READ|PROT_WRITE, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if(p == (char*)-1)
+    fail("readonly private map");
+  p[0] = 'P';
+  pid = fork();
+  if(pid < 0)
+    fail("private fork");
+  if(pid == 0){
+    if(p[0] != 'P')
+      exit(1);
+    p[0] = 'C';
+    exit(p[0] != 'C');
+  }
+  if(wait(&status) != pid || status != 0 || p[0] != 'P' ||
+     munmap(p, PGSZ) < 0 || readat(FILE2, 0) != '0')
+    fail("private snapshot");
+  printf("test6 permissions and private fork snapshot ok\n");
+
+  fd = open(FILE1, O_RDWR);
+  p = mmap(0, PGSZ, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if(p == (char*)-1 || p[0] != 'Z')
+    fail("shared resident page");
+  pid = fork();
+  if(pid < 0)
+    fail("shared fork");
+  if(pid == 0){
+    p[0] = 'F';
+    exit(0);  // exit must flush the dirty page even after close(fd).
+  }
+  if(wait(&status) != pid || status != 0 || p[0] != 'F' ||
+     readat(FILE1, 0) != 'F' || munmap(p, PGSZ) < 0)
+    fail("shared fork and exit");
+  printf("test7 shared fork and exit writeback ok\n");
 
   printf("mmaptest: all tests passed\n");
   exit(0);

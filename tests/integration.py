@@ -219,6 +219,10 @@ def run(group, cpus, superpages, path, sched, security=0, image=None, changed_ca
                 qemu.execute("symlinktest", "^test symlinks: ok$", "^test concurrent symlinks: ok$", timeout=90)
                 qemu.execute("ln -s match tryfind/rel")
                 qemu.execute("cat tryfind/rel", "^ok$")
+            elif group == "mmap":
+                qemu.execute("mmaptest", "^test6 permissions and private fork snapshot ok$",
+                             "^test7 shared fork and exit writeback ok$",
+                             "^mmaptest: all tests passed$", timeout=60)
             elif group == "paging":
                 count = "[1-9][0-9]*" if superpages else "0"
                 qemu.execute("pgtbltest", "^print_pgtbl: OK$", "^ugetpid_test: OK$",
@@ -285,7 +289,7 @@ def run_integrity_suite(cpus, superpages, log, sched, security):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("group", choices=[
-        "access", "integrity", "manifest", "sha256", "security", "smoke", "paging", "locks", "rw", "sched", "fs", "regression", "usertests",
+        "access", "integrity", "manifest", "sha256", "security", "smoke", "mmap", "paging", "locks", "rw", "sched", "fs", "regression", "usertests",
     ])
     parser.add_argument("--cpus", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--superpages", type=int, choices=(0, 1), default=1)

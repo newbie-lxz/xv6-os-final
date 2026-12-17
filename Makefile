@@ -9,7 +9,7 @@ SHA256_SELFTEST ?= 0
 MANIFEST_SELFTEST ?= 0
 INTEGRITY_SELFTEST ?= 0
 GRADE ?= integration
-TEST_GROUPS ?= smoke paging sched locks fs regression
+TEST_GROUPS ?= smoke mmap paging sched locks fs regression
 K=kernel
 U=user
 

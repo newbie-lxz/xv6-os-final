@@ -424,6 +424,7 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
     if(n > len)
       n = len;
     memmove((void *)(pa0 + (dstva - va0)), src, n);
+    *pte |= PTE_D;  // Kernel copies bypass the user PTE dirty bit.
 
     len -= n;
     src += n;
@@ -447,7 +448,7 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
       return -1;
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+      if((pa0 = vmfault(pagetable, va0, 1)) == 0) {
         return -1;
       }
     }
@@ -521,7 +522,7 @@ prot2pte(int prot)
   if(prot & PROT_READ)
     perm |= PTE_R;
   if(prot & PROT_WRITE)
-    perm |= PTE_W;
+    perm |= PTE_R | PTE_W;  // RISC-V forbids W without R
   if(prot & PROT_EXEC)
     perm |= PTE_X;
   return perm;
@@ -533,31 +534,24 @@ prot2pte(int prot)
 int
 vmwriteback(pagetable_t pagetable, uint64 va, uint64 len, uint64 foff, struct inode *ip)
 {
-  int r = 0;
-
-  // writing file blocks must happen inside a log transaction
-  begin_op();
-  ilock(ip);
+  // Bound each filesystem transaction even for large mappings.
   for(uint64 a = va; a < va + len; a += PGSIZE){
     pte_t *pte = walk(pagetable, a, 0);
-    if(pte == 0 || (*pte & PTE_V) == 0)
-      continue;
-    if((*pte & PTE_D) == 0)
+    if(!pte || (*pte & (PTE_V | PTE_D)) != (PTE_V | PTE_D))
       continue;
     uint64 off = foff + (a - va);
-    if(off >= ip->size)
-      break;
-    uint n = PGSIZE;
-    if(off + n > ip->size)
-      n = ip->size - off;
-    if(writei(ip, 0, PTE2PA(*pte), off, n) != (int)n){
-      r = -1;
-      break;
-    }
+    begin_op();
+    ilock(ip);
+    uint n = off >= ip->size ? 0 : ip->size - off;
+    if(n > PGSIZE)
+      n = PGSIZE;
+    int ok = !n || writei(ip, 0, PTE2PA(*pte), off, n) == (int)n;
+    iunlock(ip);
+    end_op();
+    if(!ok)
+      return -1;
   }
-  iunlock(ip);
-  end_op();
-  return r;
+  return 0;
 }
 
 uint64
@@ -598,8 +592,12 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
     memset((void *) mem, 0, PGSIZE);
     uint off = v->offset + (va - v->addr);
     ilock(v->file->ip);
-    readi(v->file->ip, 0, mem, off, PGSIZE);
+    int nr = readi(v->file->ip, 0, mem, off, PGSIZE);
     iunlock(v->file->ip);
+    if(nr < 0){
+      kfree((void *)mem);
+      return 0;
+    }
     if(mappages(pagetable, va, PGSIZE, mem, prot2pte(v->prot)) != 0){
       kfree((void *) mem);
       return 0;

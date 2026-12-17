@@ -9,6 +9,7 @@
 #include "riscv.h"
 #include "defs.h"
 #include "param.h"
+#include "memlayout.h"
 #include "stat.h"
 #include "spinlock.h"
 #include "proc.h"
@@ -744,12 +745,25 @@ sys_mmap(void)
     return -1;
   argaddr(5, &offset);
 
-  if(addr != 0 || len <= 0 || offset < 0 || offset % PGSIZE)
+  if(addr != 0 || len <= 0 || offset % PGSIZE ||
+     offset > (uint64)MAXFILE * BSIZE || len > 0x7fffffff - (PGSIZE - 1))
     return -1;
-  if((flags & (MAP_SHARED|MAP_PRIVATE)) == 0 ||
-     (flags & (MAP_SHARED|MAP_PRIVATE)) == (MAP_SHARED|MAP_PRIVATE))
+  if((flags != MAP_SHARED && flags != MAP_PRIVATE) ||
+     !(prot & (PROT_READ | PROT_WRITE)) || (prot & ~(PROT_READ | PROT_WRITE)))
     return -1;
-  if(f->type != FD_INODE)
+  if(f->type != FD_INODE || !f->readable)
+    return -1;
+  int shared_write = flags == MAP_SHARED && (prot & PROT_WRITE);
+#if SECURITY
+  if(shared_write && p->sandbox_readonly)
+    return deny_sandbox();
+#endif
+  if(shared_write && !f->writable)
+    return -1;
+  ilock(f->ip);
+  int regular = f->ip->type == T_FILE;
+  iunlock(f->ip);
+  if(!regular)
     return -1;
   len = PGROUNDUP(len);
 
@@ -760,7 +774,7 @@ sys_mmap(void)
       break;
     }
   }
-  if(v == 0 || p->mmap_hint < (uint64)len)
+  if(v == 0 || p->mmap_hint < PGROUNDUP(p->sz) + (uint64)len)
     return -1;
 
   // No physical pages are allocated here: pages are loaded lazily
@@ -787,7 +801,7 @@ sys_munmap(void)
 
   argaddr(0, &addr);
   argint(1, &len);
-  if(len <= 0 || addr % PGSIZE)
+  if(len <= 0 || len > 0x7fffffff - (PGSIZE - 1) || addr % PGSIZE || addr >= MAXVA)
     return -1;
   len = PGROUNDUP(len);
 
@@ -807,8 +821,9 @@ sys_munmap(void)
   if(!fromstart && !fromend)
     return -1;  // splitting a region in the middle is not supported
 
-  if(v->flags & MAP_SHARED)
-    vmwriteback(p->pagetable, addr, len, v->offset + (addr - v->addr), v->file->ip);
+  if(v->flags == MAP_SHARED &&
+     vmwriteback(p->pagetable, addr, len, v->offset + (addr - v->addr), v->file->ip) < 0)
+    return -1;
 
   uvmunmap(p->pagetable, addr, len / PGSIZE, 1);
 
@@ -822,7 +837,11 @@ sys_munmap(void)
   } else {
     v->len -= len;
   }
-  if(addr == p->mmap_hint)
-    p->mmap_hint += len;
+  if(addr == p->mmap_hint){
+    p->mmap_hint = USYSCALL;
+    for(int i = 0; i < NVMA; i++)
+      if(p->vmas[i].used && p->vmas[i].addr < p->mmap_hint)
+        p->mmap_hint = p->vmas[i].addr;
+  }
   return 0;
 }

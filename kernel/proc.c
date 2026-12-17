@@ -331,6 +331,44 @@ growproc(int n)
   return 0;
 }
 
+// uvmcopy covers only [0, sz). VMA pages live above the heap.
+// Share resident pages, using the existing COW handler for private writes.
+// Leave absent pages lazy and defer filedup until every mapping succeeds.
+static int
+vma_fork(struct proc *p, struct proc *np)
+{
+  for(int i = 0; i < NVMA; i++){
+    struct vma *v = &p->vmas[i];
+    if(!v->used)
+      continue;
+    for(uint64 a = v->addr; a < v->addr + v->len; a += PGSIZE){
+      pte_t *pte = walk(p->pagetable, a, 0);
+      if(!pte || !(*pte & PTE_V))
+        continue;
+      uint64 pa = PTE2PA(*pte);
+      uint flags = PTE_FLAGS(*pte);
+      if(v->flags == MAP_PRIVATE && (flags & PTE_W)){
+        flags = (flags & ~PTE_W) | PTE_COW;
+        *pte = PA2PTE(pa) | flags;
+      }
+      if(mappages(np->pagetable, a, PGSIZE, pa, flags) < 0){
+        // No file references have been duplicated yet. Parent COW pages
+        // with one reference regain write access on the next write.
+        for(int j = 0; j <= i; j++){
+          struct vma *old = &p->vmas[j];
+          if(old->used)
+            uvmunmap(np->pagetable, old->addr, old->len / PGSIZE, 1);
+        }
+        sfence_vma();
+        return -1;
+      }
+      kref(pa);
+    }
+  }
+  sfence_vma();
+  return 0;
+}
+
 // Create a new process, copying the parent.
 // Sets up child kernel stack to return as if from fork() system call.
 int
@@ -352,6 +390,11 @@ kfork(void)
     return -1;
   }
   np->sz = p->sz;
+  if(vma_fork(p, np) < 0){
+    freeproc(np);
+    release(&np->lock);
+    return -1;
+  }
   for(i = 0; i < NVMA; i++){
     if(p->vmas[i].used){
       np->vmas[i] = p->vmas[i];

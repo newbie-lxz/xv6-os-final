@@ -12,6 +12,7 @@
 #include "sysinfo.h"
 #if SECURITY
 #include "sandbox.h"
+#include "fcntl.h"
 #include "syscall.h"
 #endif
 
@@ -54,7 +55,7 @@ sys_sbrk(void)
   argint(0, &n);
   argint(1, &t);
   addr = myproc()->sz;
-  if(n > 0 && addr + n > USYSCALL)
+  if(n > 0 && addr + n > myproc()->mmap_hint)
     return -1;
   // Preserve xv6's no-op behavior when a shrink would underflow.
   if(n < 0 && (uint64)-(long)n > addr)
@@ -164,6 +165,15 @@ sys_setsandbox(void)
   if(policy != SANDBOX_NOFORK && policy != SANDBOX_READONLY && policy != SANDBOX_RESTRICTED)
     return -1;
 
+  // Do not report a read-only transition while a writable shared
+  // mapping can still update its file without a write syscall.
+  if(policy != SANDBOX_NOFORK){
+    for(int i = 0; i < NVMA; i++){
+      struct vma *v = &p->vmas[i];
+      if(v->used && v->flags == MAP_SHARED && (v->prot & PROT_WRITE))
+        return -1;
+    }
+  }
   if(policy != SANDBOX_READONLY)
     p->sandbox_mask |= 1UL << SYS_fork;
   if(policy != SANDBOX_NOFORK){
