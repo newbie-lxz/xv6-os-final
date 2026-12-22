@@ -8,12 +8,15 @@ enum { BATCH = 16, EXPECTED_BLOCKS = 65803 };
 static uint data[BATCH][BSIZE / sizeof(uint)];
 
 int
-main(void)
+main(int argc, char **argv)
 {
+  int verbose = argc == 2 && strcmp(argv[1], "-v") == 0;
   int fd = open("big.file", O_CREATE | O_WRONLY | O_TRUNC);
   if(fd < 0)
     exit(1);
 
+  if(verbose)
+    printf("writing bigfile (one dot per 100 blocks)\n");
   // Batch disk transactions, retaining a separate value for every block.
   for(int block = 0; block < EXPECTED_BLOCKS; ){
     int count = EXPECTED_BLOCKS - block;
@@ -25,8 +28,13 @@ main(void)
       printf("bigfile: write failed at block %d\n", block);
       exit(1);
     }
+    // A batch may cross a 100-block boundary without landing on it.
+    if(verbose && (block + count) / 100 != block / 100)
+      printf(".");
     block += count;
   }
+  if(verbose)
+    printf("\n");
   if(write(fd, data, BSIZE) >= 0 || close(fd) < 0){
     printf("bigfile: size limit failed\n");
     exit(1);
@@ -50,8 +58,13 @@ main(void)
         printf("bigfile: wrong content at block %d\n", block + i);
         exit(1);
       }
+    // A batch may cross a 100-block boundary without landing on it.
+    if(verbose && (block + count) / 100 != block / 100)
+      printf(".");
     block += count;
   }
+  if(verbose)
+    printf("\n");
   if(read(fd, data, BSIZE) != 0 || close(fd) < 0 || unlink("big.file") < 0){
     printf("bigfile: EOF or cleanup failed\n");
     exit(1);

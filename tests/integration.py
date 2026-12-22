@@ -7,6 +7,7 @@ import re
 import selectors
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -46,6 +47,7 @@ class Qemu:
         self.selector.register(self.qemu.stdout, selectors.EVENT_READ)
         self.logfile = logfile
         self.remaining = b""
+        self.live = False
 
     def read_serial(self):
         chunk = os.read(self.qemu.stdout.fileno(), 65536)
@@ -57,10 +59,22 @@ class Qemu:
 
     def expect(self, delimiter, timeout, *, expected_panic=None):
         deadline = time.monotonic() + timeout
+        shown = 0
         while delimiter not in self.remaining:
             if not self.selector.select(max(0, deadline - time.monotonic())):
                 raise RuntimeError(f"timeout waiting for {delimiter!r}")
             self.read_serial()
+            if self.live and delimiter == b"\n$ ":
+                # Stream partial lines (including progress dots). The shell prompt
+                # can span two reads. Show it with the next command, after PASS.
+                end = len(self.remaining)
+                if self.remaining.endswith(b"\n$ "):
+                    end -= 2
+                elif self.remaining.endswith(b"\n$"):
+                    end -= 1
+                sys.stdout.buffer.write(self.remaining[shown:end])
+                sys.stdout.buffer.flush()
+                shown = end
             before, marker, rest = self.remaining.partition(b"panic:")
             if marker:
                 message, newline, _ = rest.partition(b"\n")
@@ -87,6 +101,8 @@ class Qemu:
 
     def execute(self, command, *patterns, timeout=25, forbidden=()):
         start = time.monotonic()
+        if self.live:
+            print("$ ", end="", flush=True)
         self.qemu.stdin.write(command.encode() + b"\n")
         self.qemu.stdin.flush()
         output = self.expect(b"\n$ ", timeout)
@@ -128,7 +144,12 @@ class Qemu:
 def run(group, cpus, superpages, path, sched, security=0, image=None, changed_cat=False):
     with path.open("wb") as logfile:
         qemu = Qemu(cpus, superpages, logfile, sched, security, group, image)
+        # Keep the shared Qemu helper quiet for the other final projects.
+        qemu.live = group in ("smoke", "paging", "locks", "rw", "fs", "regression", "usertests") or (
+            group == "sched" and sched == "mlfq")
         try:
+            if qemu.live:
+                print(f"\n=== {group} ({cpus} CPUs) ===", flush=True)
             boot = qemu.expect(b"\n$ ", 60)
             assert "xv6 kernel is booting" in boot and "init: starting sh" in boot, boot
             for hart in range(1, cpus):
@@ -213,7 +234,7 @@ def run(group, cpus, superpages, path, sched, security=0, image=None, changed_ca
                 qemu.execute("trace 32768 cat tryfind/match", r"^\d+: syscall open -> [0-9]+$", "^ok$")
                 qemu.execute("sandbox 32768 - cat tryfind/match", "cannot open", forbidden=("^ok$",))
                 qemu.execute("sandbox 32768 tryfind/match cat tryfind/match", "^ok$")
-                qemu.execute("ostest", "^ostest: OK$")
+                qemu.execute("ostest -v", "^ostest: OK$")
                 qemu.execute("bttest", r"^backtrace:\n0x[0-9a-f]+")
                 qemu.execute("alarmtest", "test0 passed", "test1 passed", "test2 passed", "test3 passed", timeout=120)
                 qemu.execute("symlinktest", "^test symlinks: ok$", "^test concurrent symlinks: ok$", timeout=90)
@@ -239,7 +260,7 @@ def run(group, cpus, superpages, path, sched, security=0, image=None, changed_ca
                 command = "schedclasstest" if sched == "classes" else "mlfqtest"
                 qemu.execute(command, f"^{command}: OK$", timeout=80)
             elif group == "fs":
-                qemu.execute("bigfile", "^wrote 65803 blocks$", "^bigfile recreate and truncate: OK$",
+                qemu.execute("bigfile -v", "^wrote 65803 blocks$", "^bigfile recreate and truncate: OK$",
                              "^bigfile done; ok$", timeout=600)
             elif group == "regression":
                 qemu.execute("usertests -q", "^ALL TESTS PASSED$", timeout=900)
